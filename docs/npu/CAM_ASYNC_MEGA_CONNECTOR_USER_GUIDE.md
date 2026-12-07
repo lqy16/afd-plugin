@@ -85,7 +85,11 @@ FFN work overlaps ubatch 1's Attention work.
   Attention DP advances a sequence ring `1..SPLIT_SEQUENCE_MAX` (currently 32)
   with half-ring ordering and `PUBLISHED`/`TAKEN`/`READY`/`CONSUMED`
   handshakes. The single FFN lane scans DPs round-robin and claims a task once
-  all Attention ranks in that DP publish the next generation.
+  all Attention ranks in that DP publish the next generation. After a full scan
+  finds no work, the kernel waits 200 system cycles before scanning again. After
+  10 s without a claim, that call returns zero expert counts and leaves the DP
+  cursor and generations intact for the next call. The deadline applies only
+  while selecting a DP.
 - **Startup failure propagation**: FFN weight conversion runs before transport
   setup. Caught failures are published to the Store (30-minute startup
   allowance, 30-second acknowledgement timeout) so all A/F ranks raise the same
@@ -126,6 +130,9 @@ the following device behaviors beyond the host suite and 2A2F configuration:
 - Run more than 96 dispatch/combine calls per active DP (at least three full
   `SPLIT_SEQUENCE_MAX=32` sequence-ring laps), including empty routes and uneven
   TP publication.
+- Leave FFN idle across two 10 s timeouts, then submit a request. With PCP2,
+  also publish one rank before a timeout and the other after it. Verify zero
+  expert counts on idle calls and a single correct result for the pending task.
 - Verify output accuracy against the reference and continued progress with DBO
   both disabled and enabled, across TP1/TP2 and FlashComm1 off/on where
   supported.

@@ -504,18 +504,29 @@ __aicore__ inline void MegaFusedMoe<TemplateMegaFusedMoeTypeFunc>::ProcessWave(D
     auto *td = params_.tilingData;
     auto &window = params_.peermemInfo;
     auto *claims = reinterpret_cast<__gm__ int32_t *>(window.rankSyncInWorldPtr + window.mte.ffnEnd);
+    // Block 0's progress slot holds the dispatch tag, combine progress, then this launch's selected DP.
+    auto *claimedDp = reinterpret_cast<__gm__ int32_t *>(window.rankSyncInWorldPtr + PEERMEM_MIN_RANK_SYNC_SIZE) + 2;
     uint32_t dpCount = td->splitAttentionRanks / td->splitDpSize;
     if constexpr (g_coreType == AIV) {
         ResetSplitWorkspace();
         if (aivCoreIdx_ == 0U) {
-            SplitClaimNextDp(window.rankSyncInWorldPtr, claims, dpCount, td->splitDpSize);
+            const int32_t dp = SplitClaimNextDp(window.rankSyncInWorldPtr, claims, dpCount, td->splitDpSize);
+            WriteGmByPassDCache(claimedDp, dp);
+            if (dp < 0) {
+                auto *counts = reinterpret_cast<__gm__ int32_t *>(params_.expertTokenNumsOutGmAddr);
+                for (uint32_t expert = 0; expert < moeExpertPerRank_; ++expert) {
+                    WriteGmByPassDCache(counts + expert, 0);
+                }
+            }
         }
         PipeBarrier<PIPE_ALL>();
     }
     SyncAll<false>();
-    // A single stream owns the window: the DP before the new cursor is this call's claim.
-    uint32_t next = ReadGmByPassDCache(claims);
-    uint32_t dp = next == 0 ? dpCount - 1 : next - 1;
+    const int32_t dp = ReadGmByPassDCache(claimedDp);
+    if (dp < 0) {
+        SetCtrlSpr<OVERFLOW_MODE_CTRL, OVERFLOW_MODE_CTRL>(originalOverflow);
+        return;
+    }
     td->splitDpStart = dp * td->splitDpSize;
     td->splitSequence = ReadGmByPassDCache(claims + 1 + dp);
     derived.ProcessMoeExpertStages();

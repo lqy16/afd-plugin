@@ -30,9 +30,12 @@ __aicore__ inline void SplitWait(__gm__ int32_t *word, uint32_t sequence, bool p
     }
 }
 // FFN-local words: next DP to inspect, then the last claimed generation for each DP.
-__aicore__ inline void SplitClaimNextDp(GM_ADDR window, __gm__ int32_t *claims, uint32_t dpCount, uint32_t width)
+__aicore__ inline int32_t SplitClaimNextDp(GM_ADDR window, __gm__ int32_t *claims, uint32_t dpCount, uint32_t width)
 {
-    uint32_t dp = ReadGmByPassDCache(claims);
+    constexpr int64_t IDLE_TIMEOUT_CYCLES = 10'000'000'000LL; // 10 s on the Ascend 950 system counter.
+    const int64_t start = GetSystemCycle();
+    const uint32_t firstDp = ReadGmByPassDCache(claims);
+    uint32_t dp = firstDp;
     for (;;) {
         int32_t sequence = ReadGmByPassDCache(claims + 1 + dp) % AfdAsync::SPLIT_SEQUENCE_MAX + 1;
         uint32_t member = 0;
@@ -43,9 +46,14 @@ __aicore__ inline void SplitClaimNextDp(GM_ADDR window, __gm__ int32_t *claims, 
         if (member == width) {
             WriteGmByPassDCache(claims + 1 + dp, sequence);
             WriteGmByPassDCache(claims, static_cast<int32_t>(next));
-            return;
+            return static_cast<int32_t>(dp);
         }
         dp = next;
+        if (dp == firstDp) {
+            const int64_t now = GetSystemCycle();
+            if (now - start >= IDLE_TIMEOUT_CYCLES) { return -1; }
+            while (GetSystemCycle() - now < GM_FLAG_POLL_BACKOFF_CYCLES) {}
+        }
     }
 }
 __aicore__ inline bool SplitMember(const MegaFusedMoeTilingData *td, uint32_t rank)
