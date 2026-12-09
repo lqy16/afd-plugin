@@ -92,15 +92,27 @@ def test_split_request_replays_parent_suffix_and_preserves_full_output_requests(
     prefix = batch([0], [384], [384])
     state.prepare(SimpleNamespace(batch=prefix, pcp_context=None), GraphMode.NONE)
     assert state.empty_tail and state.num_tokens == 0
+    for end in (192, 384):
+        state.prepare(
+            SimpleNamespace(
+                batch=batch([0], [end], [192]),
+                pcp_context=SimpleNamespace(global_batch=prefix),
+            ),
+            GraphMode.NONE,
+        )
+        assert state.empty_tail and state.num_tokens == 0
 
     # CP2 zigzag ownership of the final 512 tokens. Only rank 0 owns the tail.
     suffix = batch([0], [768], [512])
     for ends, retained in [([384, 768], [0, 128]), ([512, 640], [0, 0])]:
         local = batch([0, 0], ends, [128, 128])
-        plan = state._build_replay_plan(
-            SimpleNamespace(
-                batch=local, pcp_context=SimpleNamespace(global_batch=suffix)
-            )
+        inputs = SimpleNamespace(
+            batch=local,
+            pcp_context=SimpleNamespace(global_batch=suffix),
+            metadata_producer_stream=None,
         )
+        plan = state._build_replay_plan(inputs)
         np.testing.assert_array_equal(plan.kept_lens, retained)
         assert plan.uses_pcp_replay and plan.num_tokens == 128
+        state.prepare(inputs, GraphMode.NONE)
+        assert not state.empty_tail and state.num_actual_tokens == sum(retained)

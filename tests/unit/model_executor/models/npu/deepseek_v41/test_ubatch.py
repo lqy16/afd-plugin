@@ -7,6 +7,7 @@ from collections import namedtuple
 from contextlib import nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -80,6 +81,7 @@ def runtime(monkeypatch):
         build_slot_mappings_by_layer=lambda slots, config: slots,
     )
     stub("vllm.v1.worker.ubatch_utils", UBatchSlice=Slice)
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.ubatching", Mock())
     stub(
         "vllm_ascend.ops.rope_dsv4",
         get_cos_and_sin_dsa=lambda positions, *, use_cache: (
@@ -193,33 +195,26 @@ def test_engram_lookups_use_parent_token_offsets_for_each_stage(pcp_run):
 
 
 @pytest.mark.parametrize("has_ids", [False, True])
-def test_empty_replay_writes_kv_then_hands_off_zero_rows_per_layer(runtime, has_ids):
+@pytest.mark.parametrize("write_kv", [False, True])
+def test_empty_replay_only_services_peer_per_layer(runtime, has_ids, write_kv):
     module, _ = runtime
-    messages = []
+    hooks = sys.modules["vllm.v1.worker.ubatching"]
     hidden, pre_mix = torch.ones(3, 2, 4), torch.ones(3, 2)
     positions = torch.arange(3)
     ids = positions if has_ids else None
-
-    def handoff(layer):
-        return lambda x, input_ids: messages.append(
-            (layer, x.shape, None if input_ids is None else input_ids.shape)
-        )
 
     model = SimpleNamespace(
         decoder_replay_start=1,
         end_layer=3,
         aux_hidden_state_layers=(0, 2),
-        layers=[SimpleNamespace(mlp=handoff(i)) for i in range(3)],
     )
-    layers = SimpleNamespace(
-        write_batch_kv=lambda *args: messages.append(("kv", *args))
-    )
+    layers = SimpleNamespace(write_batch_kv=hooks.write_kv if write_kv else None)
     result = module._empty_replay(model, layers, hidden, pre_mix, positions, ids)
-    id_shape = (0,) if has_ids else None
-    kv, *handoffs = messages
-    assert kv[0] == "kv"
-    torch.testing.assert_close(kv[1:], (hidden, pre_mix, positions, ids))
-    assert handoffs == [(1, (0, 4), id_shape), (2, (0, 4), id_shape)]
+    expected = [call.write_kv(hidden, pre_mix, positions, ids)] if write_kv else []
+    assert (
+        hooks.mock_calls
+        == expected + [call.dbo_maybe_run_recv_hook(), call.dbo_yield()] * 2
+    )
     assert [x.shape for x in result] == [hidden.shape, pre_mix.shape, (3, 4)]
     assert all(x.count_nonzero() == 0 for x in result)
 
