@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
+from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.ubatching import (
     dbo_enabled,
     dbo_maybe_run_recv_hook,
@@ -278,13 +279,27 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
             # Only Attention schedulers own the token limit. All window offsets
             # must be derived from the same capacity, including on FFN workers.
             if self.afd_config.role == "attention":
-                store.set(
-                    f"capacity/{self.role_rank}",
-                    str(
-                        self.vllm_config.scheduler_config.max_num_batched_tokens
-                        // parallel.tensor_parallel_size
-                    ),
-                )
+                scheduler = self.vllm_config.scheduler_config
+                rows = scheduler.max_num_batched_tokens
+                full_rows = rows
+                max_seqs = scheduler.max_num_seqs
+                if dbo:
+                    rows = cdiv(rows, parallel.num_ubatches)
+                if parallel.prefill_context_parallel_size > 1:
+                    cp = parallel.prefill_context_parallel_size
+                    pad = 2 * max_seqs
+                    full_rows = min(full_rows, cdiv(full_rows, cp) + pad)
+                    rows = min(rows, cdiv(rows, cp) + pad)
+                if dbo:
+                    # Below the threshold a batch is sent without splitting.
+                    threshold = max(
+                        parallel.dbo_prefill_token_threshold,
+                        min(parallel.dbo_decode_token_threshold, max_seqs + 1),
+                    )
+                    rows = max(rows, threshold - 1)
+                rows = min(rows, full_rows)
+                rank_rows = cdiv(rows, parallel.tensor_parallel_size)
+                store.set(f"capacity/{self.role_rank}", str(rank_rows))
             capacity = max(
                 int(store.get(f"capacity/{dp}")) for dp in range(self.attn_size)
             )

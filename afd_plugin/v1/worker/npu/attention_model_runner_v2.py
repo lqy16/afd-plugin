@@ -39,6 +39,7 @@ from afd_plugin.connectors import (
     AFDConnectorFactory,
     AFDForwardContextMetadata,
 )
+from afd_plugin.connectors.npu.async_mega import CAMAsyncMegaAFDConnector
 from afd_plugin.forward_context import use_afd_metadata_provider
 from afd_plugin.v1.worker.attention_metadata import (
     AFDMetadataProviderMixin,
@@ -340,6 +341,15 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
         super().load_model(load_dummy_weights, *args, **kwargs)
         if not self.connector.is_initialized:
             self.connector.init_afd_connector()
+
+    def _dummy_run(self, num_tokens: int, *args, is_profile: bool = False, **kwargs):
+        parallel = self.parallel_config
+        if is_profile and isinstance(self.connector, CAMAsyncMegaAFDConnector):
+            lane = self.connector.lane
+            assert lane is not None
+            capacity = lane.buffer.layout.capacity * parallel.tensor_parallel_size
+            num_tokens = min(num_tokens, capacity)
+        return super()._dummy_run(num_tokens, *args, is_profile=is_profile, **kwargs)
 
     # Native MRV2 imports its factory by value; scope that binding while
     # preserving Ascend's KV initialization (too large to copy). The native
