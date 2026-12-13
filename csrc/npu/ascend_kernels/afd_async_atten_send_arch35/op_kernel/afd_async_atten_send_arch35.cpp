@@ -35,12 +35,14 @@ template <uint8_t DispatchQuantMode, uint8_t DispatchQuantOutType, uint8_t Combi
 __global__ __aicore__ void afd_async_atten_send_arch35(GM_ADDR context, GM_ADDR x, GM_ADDR topk_ids, GM_ADDR topk_weights, GM_ADDR snapshot_data, GM_ADDR snapshot_scales, GM_ADDR completion, GM_ADDR workspaceGM, GM_ADDR tilingGM)
 {
     InitSocState();
+    const uint64_t traceStart = AfdMegaTrace::Begin();
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     REGISTER_TILING_DEFAULT(MegaDispatchSendTilingData);
     GET_TILING_DATA_WITH_STRUCT(MegaDispatchSendTilingData, tilingData, tilingGM);
     using Weight = typename std::conditional<DispatchQuantOutType == 3, fp8_e5m2_t, fp8_e4m3fn_t>::type;
     MegaDispatchSendImpl::MegaDispatchSend<bfloat16_t, bfloat16_t, float, Weight, DispatchQuantOutType,
                         CombineQuantOutType, TopkWeightsPrefetch, false> op;
+    op.trace.start = traceStart;
     op.Init(context, x, topk_ids, topk_weights, &tilingData);
     op.ProcessSplit(snapshot_data, snapshot_scales);
     if constexpr (g_coreType == AIV) {

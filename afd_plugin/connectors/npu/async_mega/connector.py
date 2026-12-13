@@ -325,6 +325,14 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
                 )
             lane = MegaLane(group, buffer)
             self.lane = lane
+            # Loaded only in a worker with the standalone A5 trace kit on PYTHONPATH.
+            try:
+                from trace_io import attach_afd
+            except ModuleNotFoundError as exc:
+                if exc.name != "trace_io":
+                    raise
+            else:
+                self.kernel_trace = attach_afd(buffer, self.world_rank)
             self.num_ubatches = 1 + int(use_ubatching)
             self.ubatch_tickets = [None] * self.num_ubatches
             self.ubatch_outputs = [None] * self.num_ubatches
@@ -373,6 +381,9 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
                 sequence,
                 layer_index=layer_slot,
             )
+            trace = getattr(self, "kernel_trace", None)
+            if trace is not None:
+                trace.calls += 1
             lane.sequence = sequence
             self.ubatch_tickets[stage] = ticket
             self.ubatch_outputs[stage] = None
@@ -421,7 +432,13 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
                     torch.npu.synchronize()
                 else:
                     with torch.npu.stream(lane.stream):
+                        trace = getattr(self, "kernel_trace", None)
+                        if full and trace is not None:
+                            # Consume the old event before its slot is recorded again.
+                            trace.retire_ffn()
                         self.ops.mega_ffn(*args)
+                        if trace is not None:
+                            trace.submit_ffn()
                         completion = (
                             lane.completions.popleft() if full else torch.npu.Event()
                         )

@@ -303,6 +303,7 @@ __aicore__ inline void MegaFusedMoeA8W4Wave<TemplateMegaFusedMoeA8W4WaveTypeFunc
             hasPendingWave = true;
         }
     }
+    this->trace.routes = static_cast<uint32_t>(gmm1Position.globalTokenIndex);
     // Drain the lagged pipeline: all three roles execute GMM2/Combine for the final wave.
     if (hasPendingWave) {
         RunGmm2CombineForWaveRange(pendingWaveRange, gmm2State, gmm2AddrInfo, combineBufferConfig, combineRowSequence);

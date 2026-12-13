@@ -10,7 +10,7 @@ these source boundaries.
 | Source category | Files | Notice |
 | --- | --- | --- |
 | CANN-derived host, tiling, computation and communication code | The three operator directories, except `op_api/` and `*_split_protocol.h`; `pybind/afd_async_mega/{aclnn_common.h,hccl_common.h,comm_context.cpp,atten_send.cpp,atten_recv.cpp,mega_ffn.cpp}` | Keep the original CANN notice verbatim. A separate UMDK-style MIT block covers the split/AFD adaptations and English-comment changes. Its `Note` explicitly identifies that scope. |
-| Split protocol and host/device compatibility helpers | The five `mega_utils/*.h` files and the three `*_split_protocol.h` files | MIT for this newly written split-development code; remove the CANN labels previously assigned to these helpers. |
+| Split protocol and host/device compatibility helpers | The six `mega_utils/*.h` files and the three `*_split_protocol.h` files | MIT for this newly written split-development code; remove the CANN labels previously assigned to these helpers. |
 | Native API and module adapters | The six `op_api/aclnn_afd_async_*` declarations/forwarders and `pybind/afd_async_mega/module.cpp` | MIT for the split-operator ABI forwarding and module registration. These files contain the new adapters rather than imported computation implementations. |
 | Direct operator tests | `tests/unit/connectors/npu/test_mega_sequence_ring.py`, `tests/unit/package/test_mega_build_files.py` | MIT headers with Huawei copyright, description, creation date, note and history; retain the repository's test contributor attribution. |
 | AFD Python framework and build integration | Connector/model/runner code, remaining framework tests and build configuration | Existing Apache-2.0 notices remain in place. The CANN-derived schema/Meta adapter block in `compat/npu/ops.py` retains its scoped CANN notice. |
@@ -32,8 +32,8 @@ notice and English-comment cleanup. File-level `\brief` text is
 merged into `Description`; detailed implementation and function documentation
 remain beside the corresponding code.
 
-`mega_utils` contains the five shared layer-selection, sequence-limit,
-sequence-ring, MTE-window and host-compatibility headers. MC2 common, OpBase,
+`mega_utils` contains the six shared layer-selection, sequence-limit,
+sequence-ring, MTE-window, timing and host-compatibility headers. MC2 common, OpBase,
 Blaze and Tensor API headers are consumed from the installed CANN SDK rather
 than vendored here.
 

@@ -38,6 +38,7 @@ template <uint8_t DispatchQuantMode, uint8_t DispatchQuantOutType, uint8_t Combi
 __global__ __aicore__ void afd_async_mega_ffn_arch35(GM_ADDR context, GM_ADDR weight1, GM_ADDR weight2, GM_ADDR weight_scales1, GM_ADDR weight_scales2, GM_ADDR expert_token_nums, GM_ADDR workspaceGM, GM_ADDR tilingGM)
 {
     InitSocState();
+    const uint64_t traceStart = AfdMegaTrace::Begin();
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     REGISTER_TILING_DEFAULT(MegaFusedMoeTilingData);
     GET_TILING_DATA_WITH_STRUCT(MegaFusedMoeTilingData, tilingData, tilingGM);
@@ -49,12 +50,14 @@ __global__ __aicore__ void afd_async_mega_ffn_arch35(GM_ADDR context, GM_ADDR we
         if constexpr (Std::IsSame<Weight, fp4x2_e2m1_t>::value) {
             MegaFusedMoeImpl::MegaFusedMoeA8W4Wave<bfloat16_t, bfloat16_t, float, Weight, DispatchQuantOutType,
                                        CombineQuantOutType, TopkWeightsPrefetch> op;
+            op.trace.start = traceStart;
             op.Init(context, weight1, weight2, weight_scales1, weight_scales2, expert_token_nums,
                     workspaceGM, &tilingData, tilingGM);
             op.Process();
         } else {
             MegaFusedMoeImpl::MegaFusedMoeA8W8Wave<bfloat16_t, bfloat16_t, float, Weight, DispatchQuantOutType,
                                        CombineQuantOutType, TopkWeightsPrefetch, false> op;
+            op.trace.start = traceStart;
             op.Init(context, weight1, weight2, weight_scales1, weight_scales2, expert_token_nums,
                     workspaceGM, &tilingData, tilingGM);
             op.Process();

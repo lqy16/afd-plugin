@@ -35,6 +35,7 @@ template <uint8_t DispatchQuantMode, uint8_t DispatchQuantOutType, uint8_t Combi
 __global__ __aicore__ void afd_async_atten_recv_arch35(GM_ADDR context, GM_ADDR topk_ids, GM_ADDR topk_weights, GM_ADDR snapshot_data, GM_ADDR snapshot_scales, GM_ADDR shared_weight1, GM_ADDR shared_weight2, GM_ADDR shared_scales1, GM_ADDR shared_scales2, GM_ADDR y, GM_ADDR completion, GM_ADDR workspaceGM, GM_ADDR tilingGM)
 {
     InitSocState();
+    const uint64_t traceStart = AfdMegaTrace::Begin();
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     REGISTER_TILING_DEFAULT(MegaCombineRecvTilingData);
     GET_TILING_DATA_WITH_STRUCT(MegaCombineRecvTilingData, tilingData, tilingGM);
@@ -45,6 +46,7 @@ __global__ __aicore__ void afd_async_atten_recv_arch35(GM_ADDR context, GM_ADDR 
     if constexpr (matching) {
         MegaCombineRecvImpl::MegaCombineRecv<bfloat16_t, bfloat16_t, float, Weight, DispatchQuantOutType,
                             CombineQuantOutType, TopkWeightsPrefetch, false> op;
+        op.trace.start = traceStart;
         op.Init(context, topk_ids, topk_weights, shared_weight1, shared_weight2,
                 shared_scales1, shared_scales2, y, workspaceGM, &tilingData, tilingGM);
         op.ProcessSplit(snapshot_data, snapshot_scales);

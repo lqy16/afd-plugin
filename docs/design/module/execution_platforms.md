@@ -402,6 +402,18 @@ released package/tag pin. Build,
 graph, profiler, and native-op changes require the matching unit and hardware
 E2E paths listed above.
 
+## A5 Mega timing experiment
+
+This branch reserves bytes 4096 through 12287 of the local rankSync region
+for a single AIV writer. Attention stores seven ticks per Send/Recv pair.
+The FFN worker records four ticks, the selected DP and the routed row count.
+With the external `trace_io` module on `PYTHONPATH` and `MEGA_TRACE_ROLE` set,
+the eager V4.1 worker copies Attention records after both microbatches finish.
+Every 128th FFN submission queues a copy before recording the existing FIFO
+event. The worker can export that copy after the event retires. The final
+partial FFN block stays on device. The device trace requires rebuilt kernels
+and assumes one in-flight Attention ticket per window.
+
 ## Limitations and open issues
 
 The canonical CUDA/Ascend versus GPU/NPU terminology remains unresolved.

@@ -240,6 +240,10 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
                     _empty_replay, model, replay.layers
                 )
 
+        # Retain the current replay state for each real DBO slice.
+        vars(input_batch)["_mega_trace_parts"] = tuple(
+            zip(local_batches, self.stages, strict=True)
+        )
         self.local_batches = local_batches
         self.sampling_restore = None
         if has_layout:

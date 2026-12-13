@@ -21,6 +21,7 @@
 #define MEGA_FUSED_MOE_ARCH35_H
 
 #include "kernel_operator.h"
+#include "mega_kernel_trace.h"
 #include "kernel_tiling/kernel_tiling.h"
 // ### PATCH START: AFD merged source layout
 #include "mc2_kernel_utils.h"
@@ -60,6 +61,7 @@ using namespace AscendC;
 template <TemplateMegaFusedMoeTypeClass>
 class MegaFusedMoe {
 public:
+    AfdMegaTrace::Record trace;
     template <int32_t QM>
     struct QuantTraits {
         using OutType = fp8_e4m3fn_t;
@@ -508,7 +510,9 @@ __aicore__ inline void MegaFusedMoe<TemplateMegaFusedMoeTypeFunc>::ProcessWave(D
     if constexpr (g_coreType == AIV) {
         ResetSplitWorkspace();
         if (aivCoreIdx_ == 0U) {
+            trace.t1 = GetSystemCycle();
             SplitClaimNextDp(window.rankSyncInWorldPtr, claims, dpCount, td->splitDpSize);
+            trace.t2 = GetSystemCycle();
         }
         PipeBarrier<PIPE_ALL>();
     }
@@ -539,6 +543,11 @@ __aicore__ inline void MegaFusedMoe<TemplateMegaFusedMoeTypeFunc>::ProcessWave(D
         }
     }
     SetCtrlSpr<OVERFLOW_MODE_CTRL, OVERFLOW_MODE_CTRL>(originalOverflow);
+    if constexpr (g_coreType == AIV) {
+        if (aivCoreIdx_ == 0U) {
+            trace.Ffn(window.rankSyncInWorldPtr, dp);
+        }
+    }
 }
 
 

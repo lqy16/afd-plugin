@@ -21,6 +21,7 @@
 #define MEGA_COMBINE_RECV_ARCH35_H
 
 #include "kernel_operator.h"
+#include "mega_kernel_trace.h"
 #include "kernel_tiling/kernel_tiling.h"
 // ### PATCH START: AFD merged source layout
 #include "mc2_kernel_utils.h"
@@ -60,6 +61,7 @@ using namespace AscendC;
 template <TemplateMegaCombineRecvTypeClass>
 class MegaCombineRecv {
 public:
+    AfdMegaTrace::Record trace;
     template <int32_t QM>
     struct QuantTraits {
         using OutType = fp8_e4m3fn_t;
@@ -462,6 +464,7 @@ __aicore__ inline void MegaCombineRecv<TemplateMegaCombineRecvTypeFunc>::Process
                                         td->splitAttentionRanks + owner, SPLIT_READY), td->splitSequence);
                 }
             }
+            trace.t1 = GetSystemCycle();
         }
         SyncAll<true>();
         if (td->bs > 0U) {
@@ -478,6 +481,11 @@ __aicore__ inline void MegaCombineRecv<TemplateMegaCombineRecvTypeFunc>::Process
         }
     }
     SetCtrlSpr<OVERFLOW_MODE_CTRL, OVERFLOW_MODE_CTRL>(originalOverflow);
+    if constexpr (g_coreType == AIV) {
+        if (aivCoreIdx_ == 0U) {
+            trace.Recv(params_.peermemInfo.rankSyncInWorldPtr);
+        }
+    }
 }
 } // namespace MegaCombineRecvImpl
 #undef TemplateMegaCombineRecvTypeClass

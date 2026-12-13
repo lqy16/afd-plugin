@@ -22,6 +22,7 @@
 
 #include <type_traits>
 #include "kernel_operator.h"
+#include "mega_kernel_trace.h"
 #include "kernel_tiling/kernel_tiling.h"
 // ### PATCH START: AFD merged source layout
 #include "mc2_kernel_utils.h"
@@ -48,6 +49,7 @@ using namespace AscendC;
 template <TemplateMegaDispatchSendTypeClass>
 class MegaDispatchSend {
 public:
+    AfdMegaTrace::Record trace;
     using QuantOutType = typename std::conditional<QuantMode == E5M2_QUANT, fp8_e5m2_t, fp8_e4m3fn_t>::type;
     using ActivationType = QuantOutType;
     using QuantScaleOutType = fp8_e8m0_t;
@@ -209,8 +211,14 @@ __aicore__ inline void MegaDispatchSend<TemplateMegaDispatchSendTypeFunc>::Proce
     SetCtrlSpr<OVERFLOW_MODE_CTRL, OVERFLOW_MODE_CTRL>(0);
     if constexpr (g_coreType == AIV) {
         const auto *td = params_.tilingData;
+        if (aivCoreIdx_ == 0U) {
+            trace.t1 = GetSystemCycle();
+        }
         for (uint32_t owner = td->splitAttentionRanks; owner < worldSize_; ++owner) {
             SplitWait(SplitWord(params_.peermemInfo.rankSyncInWorldPtr, owner, SPLIT_TAKEN), td->splitSequence, true);
+        }
+        if (aivCoreIdx_ == 0U) {
+            trace.t2 = GetSystemCycle();
         }
         params_.workspaceInfo.sharedExpertInputDataPtr = snapshotData;
         params_.workspaceInfo.sharedExpertInputScalePtr = snapshotScale;
@@ -235,6 +243,11 @@ __aicore__ inline void MegaDispatchSend<TemplateMegaDispatchSendTypeFunc>::Proce
         }
     }
     SetCtrlSpr<OVERFLOW_MODE_CTRL, OVERFLOW_MODE_CTRL>(originalOverflow);
+    if constexpr (g_coreType == AIV) {
+        if (aivCoreIdx_ == 0U) {
+            trace.Send(params_.peermemInfo.rankSyncInWorldPtr, params_.tilingData->splitLayerIndex);
+        }
+    }
 }
 }
 #undef TemplateMegaDispatchSendTypeClass

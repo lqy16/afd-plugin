@@ -523,7 +523,7 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
                     self.install_afd_metadata_on_forward_context,
                 ),
             ):
-                return super().execute_model(
+                result = super().execute_model(
                     scheduler_output,
                     intermediate_tensors,
                     dummy_run=dummy_run,
@@ -533,6 +533,10 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
                     valid_dummy_state_slots=valid_dummy_state_slots,
                     randomize_inputs=randomize_inputs,
                 )
+                trace = getattr(self.connector, "kernel_trace", None)
+                if trace is not None:
+                    trace.finish_batch(self, scheduler_output, dummy_run, is_profile)
+                return result
         finally:
             self._afd_pending_metadata = previous_metadata
             self._afd_suppress_metadata_send = previous_suppress_send
