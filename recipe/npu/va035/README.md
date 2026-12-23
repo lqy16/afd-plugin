@@ -1,27 +1,25 @@
 # A5 单机 DeepSeek V4.1 Flash 1017 异步 DeepGEMM 离线调测
 
-这是待实机验证的 VA035 专用分支。运行前核对[镜像和构建依赖](../../../docs/installation.md#va035-offline-flash-experiment)以及[环境变量](../../../docs/configuration.md#va035-offline-flash-experiment)。
+本分支在 VA035 同层归并上加入[四卡分片和 R10](../../../csrc/npu/deep_gemm/ASYNC.md#同层归并与四卡分片)。运行前核对[镜像和构建依赖](../../../docs/installation.md#va035-offline-flash-experiment)以及[环境变量](../../../docs/configuration.md#va035-offline-flash-experiment)。
 A 使用 NPU 0–3，DP4、TP1、PCP1、DCP1。F 使用 NPU 4–7，静态 EP4，每层每卡 96 个路由专家。两组均为 PP1。仅运行文本 prefill，真实权重和 tokenizer，关闭 APC，输出一个 token。不要从通用服务入口启动。
 
 ## 准备
 
-在联网机器上可用下列命令从个人 fork 重建单分支 bundle。已下载 bundle 时可跳过此步。
+在联网机器的集成分支工作树执行以下命令。已下载完整 bundle 时可跳过。
 
 ```bash
-GIT_LFS_SKIP_SMUDGE=1 git clone --single-branch -b feat/va035-dsv41-dg-megamoe \
-  https://github.com/Nova-xiao/afd-plugin.git afd-export
-git -C afd-export bundle create ../afd-va035.bundle refs/heads/feat/va035-dsv41-dg-megamoe
-sha256sum afd-va035.bundle > afd-va035.bundle.sha256
+git bundle create ../afd-va035.bundle refs/heads/feat/va035-dsv41-dg-merge-stripe
+(cd .. && sha256sum afd-va035.bundle > afd-va035.bundle.sha256)
 ```
 
 将两个文件按二进制传到宿主机与容器同路径挂载的工作目录。进入该目录，将 CONTAINER 设为目标容器名后执行下列命令。历史 LFS 数据集与本次测试无关。无需把任何数据集下载到 A5。
 
 ```bash
 sha256sum -c afd-va035.bundle.sha256
-GIT_LFS_SKIP_SMUDGE=1 git clone --single-branch -b feat/va035-dsv41-dg-megamoe afd-va035.bundle afd-va035
+GIT_LFS_SKIP_SMUDGE=1 git clone --single-branch -b feat/va035-dsv41-dg-merge-stripe afd-va035.bundle afd-va035
 cd afd-va035
 git rev-parse HEAD
-export CONTAINER=vllm035_dsv41
+export CONTAINER=l00961550_vllm035_dsv41
 export MODEL_PATH=/mnt/xds/sfs/DeepSeek-V4.1-Flash-1017/v1
 bash afd_va035_offline.sh build && bash afd_va035_offline.sh check
 ```
@@ -33,6 +31,20 @@ bash afd_va035_offline.sh build && bash afd_va035_offline.sh check
 - 运行时设置 `AFD_MBT` 和 `AFD_DG_MERGE_LIMIT`，默认分别为 8192 和 4。每个 A 的实际 MBT 受构建时指定的最大值约束。单槽物理行数按最大 MBT 的一半向上取整到 2 的幂，最小 4096，最大 65536。归并容量固定为 8。
 - `smoke` 和 `accuracy` 复用当前构建和运行时归并上限，固定使用 MBT 8192。要运行这两项，请将最大 MBT 设为至少 8192。
 - 推荐按 `build → check → full → benchmark` 顺序运行。需要定位单个阶段的问题时，可单独运行下文的各项检查。
+
+## 无打点功能检查
+
+完成默认构建、确认有八卡使用窗口后，从宿主机执行。
+
+```bash
+AFD_DG_MERGE_LIMIT=8 bash afd_va035_offline.sh smoke
+AFD_DG_MERGE_LIMIT=4 bash afd_va035_offline.sh accuracy
+docker exec -i -w "$PWD" "$CONTAINER" bash csrc/npu/deep_gemm/verify_merge.sh
+```
+
+- `smoke` 用真实第 0 层权重，让 4 个 DP 的双槽都就绪，逆序接收，再与隔离执行的结果比较。检查每张 F 的首笔归并宽度为 8。
+- `accuracy` 用真实路由运行 40 层，检查 16 道单 token 问题、双槽互换、重复输入和有界回放。检查 `summary.json` 的 `merge_all_phases`，其中含预热和诊断，不用于性能结论。
+- `verify_merge.sh` 复用同一份 VA035 编译产物。先在 4 卡上用镜像内同步 EP4 生成 4096 行与 128 行的合成权重参考，再在 4A4F 上检查归并上限 8、4、3、1，覆盖零行、短行和不满组。检查所有 BF16 元素、票据与路由数。测试中等齐所有来源的屏障只用于固定归并宽度。两个阶段共用本次独立目录 `csrc/npu/deep_gemm/build/verify-merge.*`。
 
 ## 一次加载完成冒烟、精度和校准
 
