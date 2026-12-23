@@ -23,6 +23,7 @@ from .. import _C
 ) = _C._async_dims
 MAX_GENERATION = (1 << 32) - 1
 DEFAULT_CLAMP = 10.0
+STRIPED_LAYOUT = 1 << 25
 Pair = tuple[torch.Tensor, torch.Tensor]
 Layer = tuple[Pair, Pair]
 
@@ -81,11 +82,18 @@ class AsyncMegaBuffer:
         # different inbox offsets. No host collective in Send, FFN or Recv.
         width = attn_ranks_per_dp
         valid = type(width) is int and width in (1, 2, 4)
+        # Reject unstriped peers and mismatched compile-time slot layouts
+        # before mapping any remote pointer. Keep the wire size at one int32.
+        signature = (
+            STRIPED_LAYOUT | (_C._async_merge_capacity << 20) | (CAPACITY << 3) | width
+            if valid
+            else 0
+        )
         self.union_store = union_store
         backend = group._get_backend(torch.device("npu"))
         if union_store is None:
             local = torch.tensor(
-                [width if valid else 0], dtype=torch.int32, device="npu"
+                [signature], dtype=torch.int32, device="npu"
             )
             widths = torch.empty(group.size(), dtype=torch.int32, device="npu")
             dist.all_gather_into_tensor(widths, local, group=group)
@@ -95,13 +103,13 @@ class AsyncMegaBuffer:
             # The VA035 workers have separate four-rank default groups. Use
             # their common TCPStore to bootstrap the eight AIV peer mappings
             # without issuing an AICPU collective on the union communicator.
-            union_store.set(f"width/{self.rank}", str(width if valid else 0))
+            union_store.set(f"width/{self.rank}", str(signature))
             agreed = [int(union_store.get(f"width/{i}")) for i in range(group.size())]
             name = backend.get_hccl_comm_name(self.rank, init_comm=True)
             self._barrier("comm")
-        if not valid or any(w != width for w in agreed):
+        if not valid or any(w != signature for w in agreed):
             raise ValueError(
-                f"Expected one common attn_ranks_per_dp in 1/2/4: {agreed}"
+                f"Expected a common striped layout, capacity, merge width and CP: {agreed}"
             )
         self.attn_ranks_per_dp = width
         self.dp_size = ATTENTION // width

@@ -98,10 +98,14 @@ constexpr auto kWriteThroughShare = static_cast<asc_store_l2_cache_mode>(12);
 // Shared Linear2 writes the last slot. Accumulate valid TopK slots in
 // their original order, then the unweighted shared contribution, in FP32.
 __aicore__ inline void combine_reduce(GM buffer, __gm__ bfloat16_t* output,
-                                     uint32_t num_tokens, uint32_t rank, uint32_t aiv_idx) {
+                                     uint32_t num_tokens, layout::SymBuffer sym, uint32_t window, uint32_t aiv_idx) {
     constexpr ub_ptr<bfloat16_t> ub_inputs(kTopK + 1, kHidden);
     static_assert(ub_inputs.offset(kNumReduceStages) <= UBSizeBytes);
-    const auto combine_input = kA.combine_input.get_ptr(buffer);
+    const uint32_t rank = sym.rank_idx;
+    GM shards[kAttention];
+    #pragma unroll
+    for (uint32_t a = 0; a < kAttention; ++a)
+        shards[a] = peer(sym, a) + slot_offset(window);
     const auto expected = min(ceil_div(num_tokens, BLOCK_M) * kA.config.get_num_linear2_n_blocks(), kNumAICores);
     comm::wait_for_block<kA>(buffer, rank, layout::kLinear2Ready, 0, expected);
     asc_sync_data_barrier(DSB_DDR);
@@ -110,11 +114,15 @@ __aicore__ inline void combine_reduce(GM buffer, __gm__ bfloat16_t* output,
     for (uint32_t token_idx = aiv_idx; token_idx < num_tokens; token_idx += kNumAIVs) {
         wait<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, stage_idx);
         auto tile = ub_inputs[stage_idx].ptr();
+        // Read routed rows directly into the reduction tile. The shared
+        // contribution and the original TopK validity mask never leave A.
+        const auto routed = shards[stripe_rank(rank, token_idx)];
         uint32_t num_inputs = 0;
         for (uint32_t slot = 0; slot <= kTopK; ++slot) {
             if (slot < kTopK && asc_load_dev(kA.token_dst_metadata.get_ptr(buffer, token_idx * kTopK + slot)) == ~0u)
                 continue;
-            const auto src = combine_input + kA.config.get_combine_m_idx(slot, token_idx) * kHidden;
+            const auto src = kA.combine_input.get_ptr(slot == kTopK ? buffer : routed,
+                                                     kA.config.get_combine_m_idx(slot, token_idx) * kHidden);
             copy_gm_to_ub(tile + num_inputs * kHidden, src, 1, kHidden, kHidden * sizeof(bfloat16_t),
                           asc_load_l2_cache_mode::NOTALLOC_KEEP);
             ++num_inputs;
@@ -566,7 +574,7 @@ __global__ __mix__(1, 2) void async_attn_recv_impl(layout::SymBuffer sym, uint32
     if (sub == 1)
         aiv1_epilogue_comm<kA, false>(buffer, count, sym.rank_idx, clamp, core);
     wait_for_owner_writes(sym, slot, tag);
-    combine_reduce(buffer, output, count, sym.rank_idx, core * 2 + sub);
+    combine_reduce(buffer, output, count, sym, slot, core * 2 + sub);
     asc_sync_block_arrive(PIPE_MTE2, kCleanupReadyID);
 }
 

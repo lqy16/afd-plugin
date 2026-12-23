@@ -419,12 +419,20 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
                                          uint32_t selection) {
     constexpr auto& kWorkspace = kF<Group>;
     constexpr uint32_t width = kWorkspace.config.num_ranks;
-    GM sources[width];
+    // One claim may span both slots of different DPs. Precompute all
+    // physical addresses, including peers without a ticket in this claim.
+    GM shards[kLanes];
+    #pragma unroll
+    for (uint32_t a = 0; a < kAttention; ++a) {
+        const auto base = peer(sym, a);
+        #pragma unroll
+        for (uint32_t s = 0; s < kSlots; ++s)
+            shards[a * kSlots + s] = base + slot_offset(s);
+    }
     __gm__ Inbox* inputs[width];
     #pragma unroll
     for (uint32_t m = 0; m < width; ++m) {
         const uint32_t src = member_lane<Group>(selection, m);
-        sources[m] = peer(sym, src / kSlots) + slot_offset(src % kSlots);
         inputs[m] = inbox<Group>(local_base(sym), src);
     }
     constexpr auto& kConfig = kWorkspace.config;
@@ -524,20 +532,24 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
                     }
                 }
             }
-            const auto remote_base = sources[member];
             const auto token_metadata = asc_load_dev(
                 &inputs[member]->record[pull.expert.local_expert_idx][merged_row - begin]);
             wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
             const uint32_t token_topk_idx = static_cast<uint32_t>(token_metadata);
             const uint32_t src_token_idx = token_topk_idx / kConfig.num_topk;
 
-            // Pull token data and scales
-            copy_gm_to_ub(ub_pull_token[stage_idx], kA.input.acts.data.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.hidden),
-                          kConfig.hidden, kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
-            copy_gm_to_ub(ub_pull_sf[stage_idx].ptr(),
-                          kA.input.acts.sf.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.num_input_sf_pairs),
-                          1, kConfig.num_input_sf_pairs, kConfig.num_input_sf_pairs * sizeof(int16_t),
-                          kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+            const uint32_t source = member_lane<Group>(selection, member);
+            const uint32_t endpoint = shard_lane(source, src_token_idx);
+            const auto base = shards[endpoint];
+            const bool local = source == endpoint;
+            const uint32_t row = local ? src_token_idx : foreign_row(src_token_idx);
+            const uint32_t x = row * kHidden, sf = row * kConfig.num_input_sf_pairs;
+            const auto data_ptr = local ? kA.input.acts.data.get_ptr(base, x) : kForeign.acts.data.get_ptr(base, x);
+            const auto sf_ptr = local ? kA.input.acts.sf.get_ptr(base, sf) : kForeign.acts.sf.get_ptr(base, sf);
+            copy_gm_to_ub(ub_pull_token[stage_idx], data_ptr, kConfig.hidden,
+                          asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+            copy_gm_to_ub(ub_pull_sf[stage_idx].ptr(), sf_ptr, 1, kConfig.num_input_sf_pairs,
+                          kConfig.num_input_sf_pairs * sizeof(int16_t), asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
             notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
 
             // Stage routed inputs
@@ -554,7 +566,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
 
             // Copy route weights as FP32 bits while DMA runs
             asc_store_dev(kWorkspace.routed.topk_weights.template get_ptr<uint32_t>(buffer, pool_m_idx), static_cast<uint32_t>(token_metadata >> 32));
-            asc_store_dev(kWorkspace.routed.src_metadata.get_ptr(buffer, pool_m_idx), static_cast<uint32_t>(combine_m_idx) | (member << 24));
+            asc_store_dev(kWorkspace.routed.src_metadata.get_ptr(buffer, pool_m_idx), static_cast<uint32_t>(combine_m_idx) | (endpoint << 24));
         }
 
         if (pull.m_idx_in_block >= pull.valid_m) {
@@ -717,9 +729,9 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
                           kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
             asc_unlock(PIPE_MTE2, stage_idx);
 
-            const auto dst = kA.combine_input.get_ptr(width == 1 ? sources[0] : sources[combine_metadata >> 24], static_cast<uint64_t>(combine_m_idx) * kHidden);
+            const auto dst = kA.combine_input.get_ptr(shards[combine_metadata >> 24], static_cast<uint64_t>(combine_m_idx) * kHidden);
 
-            // Push the BF16 row to its source rank through the mapped UBMEM address
+            // Return this TopK row to the same physical shard, retaining the original token index
             asc_lock(PIPE_MTE3, stage_idx);
             copy_ub_to_gm(dst, ub_push_token[stage_idx].ptr(), 1, kConfig.hidden,
                           kConfig.hidden * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
@@ -786,7 +798,7 @@ __global__ __mix__(1, 2) void async_mega_ffn_impl(layout::SymBuffer sym, __gm__ 
     } else {
         aiv1_epilogue_comm<CP, false>(buffer, count, sym.rank_idx, clamp, core, sym, selection);
         if (core == 0) {
-            // Input reads and writes to all selected peers have retired. Return each
+            // Input reads and writes across all four A ranks have retired. Return each
             // member's original tag, never its group's total or a newer posted tag.
             asc_sync_data_barrier(DSB_DDR);
             for (uint32_t m = 0; m < member_count<CP>(selection); ++m) {

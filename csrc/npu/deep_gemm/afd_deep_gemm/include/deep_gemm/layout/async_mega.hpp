@@ -5,8 +5,8 @@
 
 namespace deep_gemm::mega_moe::split {
 
-// The HCCL address space has eight endpoints. The GEMM cursor sees the CP
-// sources of one logical DP, while expert ownership remains fixed at EP4.
+// The cursor sees a static CP group or a dynamic set of ready (A, slot) lanes.
+// Expert ownership is fixed at EP4. Payload sharding never changes ticket ownership.
 constexpr uint32_t kAttention = 4, kOwners = 4, kWorld = kAttention + kOwners;
 constexpr uint32_t kSlots = 2, kLanes = kAttention * kSlots;
 constexpr uint32_t kLayers = 40, kLocal = 96, kExperts = kLocal * kOwners;
@@ -76,12 +76,45 @@ template <uint32_t CP>
 inline constexpr uint64_t kInboxOffset = kStart + kF<CP>.num_aligned_bytes;
 template <uint32_t CP>
 inline constexpr uint64_t kFBytes = kInboxOffset<CP> + kLanes * sizeof(Inbox);
-constexpr uint64_t kABytes = kStart + kSlots * kA.num_aligned_bytes;
+// A token keeps its logical row on every output shard. For a fixed row,
+// rotating all four origins by the same shift is a permutation of A ranks.
+// Rotate again every 64 rows so a repeated expert at stride 64 fans out too.
+// The mapping must never depend on the live length or generation of any DP.
+constexpr __aicore__ uint32_t stripe_shift(uint32_t token) {
+    return (token + token / kNumAIVs) % kAttention;
+}
+constexpr __aicore__ uint32_t stripe_rank(uint32_t origin, uint32_t token) {
+    return (origin + stripe_shift(token)) % kAttention;
+}
+// Shift zero reads the original input, which also feeds the shared expert.
+// In each group of four tokens, pack just the three foreign input rows.
+constexpr __aicore__ uint32_t foreign_row(uint32_t token) {
+    return token / kAttention * (kAttention - 1) + stripe_shift(token) - 1;
+}
+static_assert(kCapacity % kNumAIVs == 0 && kNumAIVs % kAttention == 0);
+constexpr uint32_t kForeignRows = kCapacity / kAttention * (kAttention - 1);
+constexpr __aicore__ uint32_t shard_lane(uint32_t source, uint32_t token) {
+    return stripe_rank(source / kSlots, token) * kSlots + source % kSlots;
+}
+
+// Only F executes routed GEMMs. Reuse the unused A routed scratch when
+// possible. Larger benchmark capacities may require a separate tail.
+struct ForeignInput {
+    uint64_t end;
+    layout::Workspace::FP8Buffer acts;
+    constexpr __aicore__ ForeignInput(uint64_t start): end(start), acts(end, kForeignRows, kHidden) {}
+};
+constexpr ForeignInput kInScratch(kA.routed.l1_acts.data.offset);
+constexpr bool kFitsScratch = kInScratch.end <= kA.combine_input.offset;
+constexpr ForeignInput kForeign(kFitsScratch ? kA.routed.l1_acts.data.offset : kA.num_aligned_bytes);
+constexpr uint64_t kSlotBytes = kFitsScratch ? kA.num_aligned_bytes : aligned(kForeign.end, layout::kNumBufferAlignmentBytes);
+static_assert(kForeign.end <= kSlotBytes);
+constexpr uint64_t kABytes = kStart + kSlots * kSlotBytes;
 constexpr uint64_t kMaxFBytes = kFBytes<1> > kFBytes<4> ? kFBytes<1> : kFBytes<4>;
 constexpr uint64_t kBytes = aligned(kABytes > kMaxFBytes ? kABytes : kMaxFBytes, 2ull << 20);
 static_assert(kFBytes<1> <= kBytes && kFBytes<2> <= kBytes && kFBytes<4> <= kBytes);
 constexpr __aicore__ uint64_t slot_offset(uint32_t slot) {
-    return kStart + slot * kA.num_aligned_bytes;
+    return kStart + slot * kSlotBytes;
 }
 
 #ifdef __CCE__
