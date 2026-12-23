@@ -10,6 +10,8 @@ using Layer = std::tuple<Pair, Pair>;
 
 struct Endpoint {
     const uint32_t rank, width;
+    // Destroy the symmetric lease (which drains its stream users) before staging.
+    torch::Tensor recv_staging;
     SymmBuffer handle;
     // Own the tensors behind every pointer until the endpoint has drained.
     std::vector<Layer> layers;
@@ -25,6 +27,10 @@ struct Endpoint {
     Endpoint(uint32_t rank, const std::string& name, float clamp, uint32_t width):
         rank(rank), width(width), handle(rank, kWorld, name, kBytes), clamp(static_cast<float>(c10::BFloat16(clamp))) {
         DJ_HOST_ASSERT(valid_width(width));
+        if constexpr (!kInlineStage) {
+            if (rank < kAttention)
+                recv_staging = torch::empty({kSlots, static_cast<int64_t>(kStageBytes)}, handle.buffer.options());
+        }
         DJ_HOST_ASSERT(std::isfinite(clamp) && clamp >= 0);
     }
 

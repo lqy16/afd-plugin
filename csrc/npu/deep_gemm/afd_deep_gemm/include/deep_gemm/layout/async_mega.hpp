@@ -109,6 +109,15 @@ constexpr bool kFitsScratch = kInScratch.end <= kA.combine_input.offset;
 constexpr ForeignInput kForeign(kFitsScratch ? kA.routed.l1_acts.data.offset : kA.num_aligned_bytes);
 constexpr uint64_t kSlotBytes = kFitsScratch ? kA.num_aligned_bytes : aligned(kForeign.end, layout::kNumBufferAlignmentBytes);
 static_assert(kForeign.end <= kSlotBytes);
+// R10 stages only remote rows, never the shared expert or the local quarter.
+// Each slot owns its marks in the unused fast-dispatch table (zeroed with
+// the HCCL allocation). The default 4K payload fits after the FP8 shards.
+// Large builds use an A-only allocation, not extra memory on every F rank.
+constexpr uint64_t kMarks = kA.fast_src_metadata.offset;
+static_assert(kMarks + kNumAICores * kL2SectorBytes <= kA.routed_m_block_count.offset);
+constexpr uint64_t kStageOffset = aligned(kForeign.end, layout::kNumBufferAlignmentBytes);
+constexpr uint64_t kStageBytes = uint64_t{kForeignRows} * kTopK * kHidden * sizeof(uint16_t);
+constexpr bool kInlineStage = kFitsScratch && kStageOffset + kStageBytes <= kA.combine_input.offset;
 constexpr uint64_t kABytes = kStart + kSlots * kSlotBytes;
 constexpr uint64_t kMaxFBytes = kFBytes<1> > kFBytes<4> ? kFBytes<1> : kFBytes<4>;
 constexpr uint64_t kBytes = aligned(kABytes > kMaxFBytes ? kABytes : kMaxFBytes, 2ull << 20);

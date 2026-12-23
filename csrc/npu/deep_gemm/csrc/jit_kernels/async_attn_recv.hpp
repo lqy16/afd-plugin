@@ -15,7 +15,7 @@ static void __instantiate() {{
 )", width);
 }
 
-static void launch_async_attn_recv(uint32_t width, mega_moe::layout::SymBuffer sym, uint32_t slot, uint64_t tag, mega_moe::layout::Weights weights, float clamp, void* output) {
+static void launch_async_attn_recv(uint32_t width, mega_moe::layout::SymBuffer sym, uint32_t slot, uint64_t tag, mega_moe::layout::Weights weights, float clamp, void* output, void* staging) {
     const auto code = async_attn_recv_source(width);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("async_attn_recv", code);
@@ -23,7 +23,7 @@ static void launch_async_attn_recv(uint32_t width, mega_moe::layout::SymBuffer s
     }
     const auto kernel = jit->compile("async_attn_recv", code);
     const auto stream = get_current_npu_stream();
-    jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores}, sym, slot, tag, weights, clamp, output);
+    jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores}, sym, slot, tag, weights, clamp, output, staging);
 }
 
 } // namespace deep_gemm

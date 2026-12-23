@@ -95,10 +95,53 @@ constexpr uint32_t kCleanupReadyID = 4;
 // CANN 9.2 forwards mode 12 but does not name write-through-share in its C API enum
 constexpr auto kWriteThroughShare = static_cast<asc_store_l2_cache_mode>(12);
 
+// R10: one AIV per AIC takes remote BF16 rows while the other runs
+// the shared expert epilogue. Publish every four assigned tokens and the
+// final partial group. A slot is reused only after its own Recv has retired.
+constexpr uint32_t kMarkStride = kL2SectorBytes / sizeof(uint64_t);
+constexpr uint32_t kPublishRows = 4;
+
+__aicore__ inline void stage_remote(GM buffer, GM* shards, uint32_t rank, uint32_t producer,
+                                    uint32_t count, __gm__ bfloat16_t* local,
+                                    __gm__ uint64_t* marks, uint64_t epoch) {
+    constexpr ub_ptr<bfloat16_t> data(1, kHidden);
+    constexpr uint32_t depth = 6;
+    static_assert(data.offset(depth) <= UBSizeBytes);
+    uint32_t cursor = 0, pending = 0;
+    for (uint32_t t = producer; t < count; t += kNumAICores) {
+        const uint32_t source = stripe_rank(rank, t);
+        if (source != rank) {
+            for (uint32_t s = 0; s < kTopK; ++s) {
+                if (asc_load_dev(kA.token_dst_metadata.get_ptr(buffer, t * kTopK + s)) == ~0u)
+                    continue;
+                const uint64_t idx = kA.config.get_combine_m_idx(s, t) * kHidden;
+                asc_lock(PIPE_MTE2, cursor);
+                copy_gm_to_ub(data[cursor].ptr(), kA.combine_input.get_ptr(shards[source], idx),
+                              1, kHidden, kHidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                asc_unlock(PIPE_MTE2, cursor);
+                asc_lock(PIPE_MTE3, cursor);
+                copy_ub_to_gm(local + (foreign_row(t) * kTopK + s) * kHidden, data[cursor].ptr(),
+                              1, kHidden, kHidden * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                asc_unlock(PIPE_MTE3, cursor);
+                cursor = (cursor + 1) % depth;
+            }
+        }
+        if (++pending == kPublishRows || t + kNumAICores >= count) {
+            pending = 0;
+            notify<PIPE_MTE3, PIPE_S>(kCommDone);
+            wait<PIPE_MTE3, PIPE_S>(kCommDone);
+            asc_sync_data_barrier(DSB_DDR);
+            asc_store_dev(marks + producer * kMarkStride, epoch | t);
+        }
+    }
+    asc_sync_data_barrier(DSB_DDR);
+}
+
 // Shared Linear2 writes the last slot. Accumulate valid TopK slots in
 // their original order, then the unweighted shared contribution, in FP32.
 __aicore__ inline void combine_reduce(GM buffer, __gm__ bfloat16_t* output,
-                                     uint32_t num_tokens, layout::SymBuffer sym, uint32_t window, uint32_t aiv_idx) {
+                                     uint32_t num_tokens, layout::SymBuffer sym, uint32_t window, uint32_t aiv_idx,
+                                     __gm__ bfloat16_t* local, uint64_t epoch) {
     constexpr ub_ptr<bfloat16_t> ub_inputs(kTopK + 1, kHidden);
     static_assert(ub_inputs.offset(kNumReduceStages) <= UBSizeBytes);
     const uint32_t rank = sym.rank_idx;
@@ -106,23 +149,31 @@ __aicore__ inline void combine_reduce(GM buffer, __gm__ bfloat16_t* output,
     #pragma unroll
     for (uint32_t a = 0; a < kAttention; ++a)
         shards[a] = peer(sym, a) + slot_offset(window);
+    auto marks = reinterpret_cast<__gm__ uint64_t*>(buffer + kMarks);
+    if ((aiv_idx & 1u) == 0)
+        stage_remote(buffer, shards, rank, aiv_idx / 2, num_tokens, local, marks, epoch);
     const auto expected = min(ceil_div(num_tokens, BLOCK_M) * kA.config.get_num_linear2_n_blocks(), kNumAICores);
     comm::wait_for_block<kA>(buffer, rank, layout::kLinear2Ready, 0, expected);
     asc_sync_data_barrier(DSB_DDR);
     notify<PIPE_MTE3, PIPE_MTE2, kNumReduceStages>(kReduceEmpty);
     uint32_t stage_idx = 0;
     for (uint32_t token_idx = aiv_idx; token_idx < num_tokens; token_idx += kNumAIVs) {
+        const bool remote = stripe_rank(rank, token_idx) != rank;
+        if (remote) {
+            const auto flag = marks + (token_idx % kNumAICores) * kMarkStride;
+            comm::wait_until([&]() __aicore__ { return asc_load_dev(flag) >= (epoch | token_idx); },
+                             [&]() __aicore__ { comm::print_local_timeout(rank); });
+            asc_sync_data_barrier(DSB_DDR);
+        }
         wait<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, stage_idx);
         auto tile = ub_inputs[stage_idx].ptr();
-        // Read routed rows directly into the reduction tile. The shared
-        // contribution and the original TopK validity mask never leave A.
-        const auto routed = shards[stripe_rank(rank, token_idx)];
         uint32_t num_inputs = 0;
         for (uint32_t slot = 0; slot <= kTopK; ++slot) {
             if (slot < kTopK && asc_load_dev(kA.token_dst_metadata.get_ptr(buffer, token_idx * kTopK + slot)) == ~0u)
                 continue;
-            const auto src = kA.combine_input.get_ptr(slot == kTopK ? buffer : routed,
-                                                     kA.config.get_combine_m_idx(slot, token_idx) * kHidden);
+            const auto src = remote && slot < kTopK ?
+                local + (foreign_row(token_idx) * kTopK + slot) * kHidden :
+                kA.combine_input.get_ptr(buffer, kA.config.get_combine_m_idx(slot, token_idx) * kHidden);
             copy_gm_to_ub(tile + num_inputs * kHidden, src, 1, kHidden, kHidden * sizeof(bfloat16_t),
                           asc_load_l2_cache_mode::NOTALLOC_KEEP);
             ++num_inputs;
@@ -550,7 +601,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
 template <uint32_t CP>
 __global__ __mix__(1, 2) void async_attn_recv_impl(layout::SymBuffer sym, uint32_t slot, uint64_t tag,
                                                   layout::Weights weights, float clamp,
-                                                  __gm__ bfloat16_t* output) {
+                                                  __gm__ bfloat16_t* output, __gm__ bfloat16_t* staging) {
     static_assert(CP == 1 || CP == 2 || CP == 4);
     asc_init();
     const auto core = static_cast<uint32_t>(block_idx);
@@ -574,7 +625,10 @@ __global__ __mix__(1, 2) void async_attn_recv_impl(layout::SymBuffer sym, uint32
     if (sub == 1)
         aiv1_epilogue_comm<kA, false>(buffer, count, sym.rank_idx, clamp, core);
     wait_for_owner_writes(sym, slot, tag);
-    combine_reduce(buffer, output, count, sym, slot, core * 2 + sub);
+    if constexpr (kInlineStage)
+        staging = reinterpret_cast<__gm__ bfloat16_t*>(buffer + kStageOffset);
+    combine_reduce(buffer, output, count, sym, slot, core * 2 + sub, staging,
+                   static_cast<uint64_t>(generation(tag)) << 32);
     asc_sync_block_arrive(PIPE_MTE2, kCleanupReadyID);
 }
 
