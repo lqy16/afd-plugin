@@ -21,7 +21,8 @@ struct Endpoint {
 
     void init_urma(const UrmaChannels::ExchangePorts& exchange_ports) {
         DJ_HOST_ASSERT(combine_channels == nullptr && layers.empty());
-        // Each AIV1 owns one send queue. All ranks also expose a registered peer buffer.
+        // The table is local to the endpoint. A uses it for input stripes and
+        // F uses it for Combine. The two roles never produce on the same SQ.
         handle.registration->init_urma(kNumAICores, exchange_ports);
         combine_channels = handle.registration->urma->device_channels;
         DJ_HOST_ASSERT(combine_channels != nullptr);

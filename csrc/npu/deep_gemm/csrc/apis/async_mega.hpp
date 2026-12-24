@@ -30,7 +30,7 @@ static void register_apis(py::module_& m) {
         auto compiler = make_jit(version, root, arch);
         py::dict entries;
         for (const auto& [name, code] : {
-                std::pair{"async_attn_send", async_attn_send_source(width)},
+                std::pair{"async_attn_send", async_attn_send_source(width, urma)},
                 std::pair{"async_mega_ffn", async_mega_ffn_source(width, urma, profile)},
                 std::pair{"async_attn_recv", async_attn_recv_source(width)}}) {
             try {

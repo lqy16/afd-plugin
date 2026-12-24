@@ -2,6 +2,7 @@
 
 #include <deep_gemm/layout/async_capacity.hpp>
 #include <deep_gemm/layout/mega_moe.hpp>
+#include <deep_gemm/layout/shard.hpp>
 
 namespace deep_gemm::mega_moe::split {
 
@@ -77,12 +78,38 @@ template <uint32_t CP>
 inline constexpr uint64_t kInboxOffset = kStart + kF<CP>.num_aligned_bytes;
 template <uint32_t CP>
 inline constexpr uint64_t kFBytes = kInboxOffset<CP> + kLanes * sizeof(Inbox);
-constexpr uint64_t kABytes = kStart + kSlots * kA.num_aligned_bytes;
+// Send retains the original input for the shared expert. The other three A
+// ranks write disjoint FP8 + SF bands into this slot's unused routed scratch.
+// Combine and shared-expert buffers are not part of the scratch region.
+static_assert(kAttention == 4 && kCapacity % kAttention == 0);
+constexpr uint32_t kBandRows = kCapacity / kAttention;
+constexpr uint32_t kForeignRows = kBandRows * (kAttention - 1);
+struct InputLocation {
+    uint32_t lane, row;
+};
+// Only Dispatch uses this physical address. Combine always uses the source lane.
+constexpr __aicore__ InputLocation input_location(uint32_t source, uint32_t token, uint32_t n) {
+    const uint32_t d = band_of(token, n);
+    return {(source + d * kSlots) % kLanes,
+            d ? (d - 1) * kBandRows + token - first_row(n, d) : token};
+}
+struct ForeignInput {
+    uint64_t end;
+    layout::Workspace::FP8Buffer acts;
+    constexpr __aicore__ ForeignInput(uint64_t start): end(start), acts(end, kForeignRows, kHidden) {}
+};
+constexpr ForeignInput kInScratch(kA.routed.l1_acts.data.offset);
+constexpr bool kFitsScratch = kInScratch.end <= kA.combine_input.offset;
+constexpr ForeignInput kForeign(kFitsScratch ? kA.routed.l1_acts.data.offset : kA.num_aligned_bytes);
+constexpr uint64_t kSlotBytes = kFitsScratch ? kA.num_aligned_bytes :
+    aligned(kForeign.end, layout::kNumBufferAlignmentBytes);
+static_assert(kForeign.end <= kSlotBytes);
+constexpr uint64_t kABytes = kStart + kSlots * kSlotBytes;
 constexpr uint64_t kMaxFBytes = kFBytes<1> > kFBytes<4> ? kFBytes<1> : kFBytes<4>;
 constexpr uint64_t kBytes = aligned(kABytes > kMaxFBytes ? kABytes : kMaxFBytes, 2ull << 20);
 static_assert(kFBytes<1> <= kBytes && kFBytes<2> <= kBytes && kFBytes<4> <= kBytes);
 constexpr __aicore__ uint64_t slot_offset(uint32_t slot) {
-    return kStart + slot * kA.num_aligned_bytes;
+    return kStart + slot * kSlotBytes;
 }
 
 #ifdef __CCE__

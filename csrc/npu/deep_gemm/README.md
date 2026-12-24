@@ -4,6 +4,15 @@
 
 异步三算子的编译方式与验证边界见 [ASYNC.md](ASYNC.md)。同步版提前归约的对照实验见 [REDUCTION_ABC.md](REDUCTION_ABC.md)。
 
+## 本分支的 URMA 输入分片
+
+在 74ce8f70 的基础上，`AFD_DG_COMBINE_TRANSPORT=urma` 同时开启 A 侧的输入分片。MTE 构建沿用原来的输入路径。原版 URMA 对照请使用 74ce8f70。切换版本后需要重建并重新校准。
+
+- 每个 A 保留本槽的完整输入供共享专家计算，按实际行数分四段。三个 AIV 分别向其他 A 写连续的 FP8 数据和 scale，等本槽的 URMA 完成后才发布给 F。两个 DBO 槽使用不同的本地队列。
+- F 先按原有规则归并同层票和选择来源。只在读取激活时使用该来源本次的行数和槽号定位物理分片。对称区优先复用 A 卡未使用的 routed scratch。四张 F 都结束后才允许原槽复用。
+- BF16 结果仍由 F 按原 token、TopK 位置和逻辑来源槽直接写回，不需要 A 间结果转发。下文谈及 Dispatch 不变的描述对应分片前的版本。
+- 从本目录执行 `g++ -std=c++20 -O2 -Iafd_deep_gemm/include check_input_shards.cpp -o /tmp/check_input_shards && /tmp/check_input_shards` 可以在 CPU 复核双槽地址及不同长度组合。
+
 ## URMA Combine
 
 `AFD_DG_COMBINE_TRANSPORT=mte` 保留原有 F 到 A 的 BF16 行回写。设置为 `urma` 后，F 卡的 AIV1 把本地输出环中每行的 GM 地址和目标偏移写成 URMA WRITE 描述符，交给 HCOMM 的 UBC_CTP 通道传输。目标偏移由 A 的槽号、Combine 缓冲区偏移和原始 token/TopK 行号计算。Dispatch、共享专家、归约和完成标志继续走原路径。两种模式都可以独立搭配 `AFD_DG_SOURCE_ORDER`。

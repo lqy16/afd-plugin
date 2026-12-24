@@ -448,12 +448,30 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
                                          __gm__ uint64_t* profile) {
     constexpr auto& kWorkspace = kF<Group>;
     constexpr uint32_t width = kWorkspace.config.num_ranks;
+#if AFD_DG_URMA_COMBINE
+    // A single claim may contain both DBO slots and unequal lengths. Even
+    // a rank with no ticket can host a band belonging to another source.
+    GM shards[kLanes];
+    uint32_t lengths[width];
+    #pragma unroll
+    for (uint32_t a = 0; a < kAttention; ++a) {
+        const auto base = peer(sym, a);
+        #pragma unroll
+        for (uint32_t s = 0; s < kSlots; ++s)
+            shards[a * kSlots + s] = base + slot_offset(s);
+    }
+#else
     GM sources[width];
+#endif
     __gm__ Inbox* inputs[width];
     #pragma unroll
     for (uint32_t m = 0; m < width; ++m) {
         const uint32_t src = member_lane<Group>(selection, m);
+#if AFD_DG_URMA_COMBINE
+        lengths[m] = rows(asc_load_dev(&control(local_base(sym))->consumed[src].value));
+#else
         sources[m] = peer(sym, src / kSlots) + slot_offset(src % kSlots);
+#endif
         inputs[m] = inbox<Group>(local_base(sym), src);
     }
     constexpr auto& kConfig = kWorkspace.config;
@@ -617,18 +635,30 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
                     }
                 }
             }
-            const auto remote_base = sources[member];
             const auto token_metadata = asc_load_dev(
                 &inputs[member]->record[pull.expert.local_expert_idx][merged_row - begin]);
             wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
             const uint32_t token_topk_idx = static_cast<uint32_t>(token_metadata);
             const uint32_t src_token_idx = token_topk_idx / kConfig.num_topk;
 
-            // Pull token data and scales
-            copy_gm_to_ub(ub_pull_token[stage_idx], kA.input.acts.data.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.hidden),
+            // Apply the physical stripe only after Nova's source permutation.
+            // Keep (member, token_topk_idx) unchanged for direct F->A Combine.
+#if AFD_DG_URMA_COMBINE
+            const uint32_t source = member_lane<Group>(selection, member);
+            const auto loc = input_location(source, src_token_idx, lengths[member]);
+            const auto base = shards[loc.lane];
+            const bool local = loc.lane == source;
+            const uint32_t x = loc.row * kHidden, sf = loc.row * kConfig.num_input_sf_pairs;
+            const auto data_ptr = local ? kA.input.acts.data.get_ptr(base, x) : kForeign.acts.data.get_ptr(base, x);
+            const auto sf_ptr = local ? kA.input.acts.sf.get_ptr(base, sf) : kForeign.acts.sf.get_ptr(base, sf);
+#else
+            const auto base = sources[member];
+            const auto data_ptr = kA.input.acts.data.get_ptr(base, static_cast<uint64_t>(src_token_idx) * kConfig.hidden);
+            const auto sf_ptr = kA.input.acts.sf.get_ptr(base, static_cast<uint64_t>(src_token_idx) * kConfig.num_input_sf_pairs);
+#endif
+            copy_gm_to_ub(ub_pull_token[stage_idx], data_ptr,
                           kConfig.hidden, kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
-            copy_gm_to_ub(ub_pull_sf[stage_idx].ptr(),
-                          kA.input.acts.sf.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.num_input_sf_pairs),
+            copy_gm_to_ub(ub_pull_sf[stage_idx].ptr(), sf_ptr,
                           1, kConfig.num_input_sf_pairs, kConfig.num_input_sf_pairs * sizeof(int16_t),
                           kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
             notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
