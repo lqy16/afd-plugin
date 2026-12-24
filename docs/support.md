@@ -1,5 +1,7 @@
 # Supported configurations
 
+> This VA035 snapshot is for the single-ticket 4K throughput ablation. Multi-ticket diagnostics described for the parent revision do not apply.
+
 AFD is experimental. Registration and accepted configuration do not establish
 hardware qualification; evidence below is scoped to its model, topology and
 source revision. See [installation](installation.md) for the pinned runtime stack.

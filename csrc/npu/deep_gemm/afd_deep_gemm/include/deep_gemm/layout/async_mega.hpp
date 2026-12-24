@@ -16,7 +16,7 @@ constexpr uint32_t kTicketWords = 5;
 // VA035 CP1 reserves all eight sources even when a launch claims fewer.
 constexpr uint32_t kMergeCapacity = kMaxMbt ? kLanes : 1;
 template <uint32_t CP>
-inline constexpr uint32_t kSources = CP == 1 ? kMergeCapacity : CP;
+inline constexpr uint32_t kSources = CP;
 constexpr uint32_t kMaxSources = kMergeCapacity > kAttention ? kMergeCapacity : kAttention;
 static_assert(kMaxSources * kLocal <= layout::kNumMaxExperts);
 static_assert(kMaxSources * kRoutes <= layout::kCountValueMask);

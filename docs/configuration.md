@@ -1,5 +1,7 @@
 # AFD configuration
 
+> The VA035 ablation snapshot compiles a single-ticket FFN. Keep the outer merge limit at 4 for the benchmark. The effective width is always 1.
+
 Pass settings through vLLM `--additional-config` under the `afd` key. Omit
 `afd` to disable the plugin. When `--worker-cls` is omitted, AFD selects the
 Attention or FFN worker for CUDA or standard Ascend NPU. Explicit worker paths

@@ -23,7 +23,7 @@ static void launch_async_mega_ffn(uint32_t width, mega_moe::layout::SymBuffer sy
     }
     const auto kernel = jit->compile("async_mega_ffn", code);
     const auto stream = get_current_npu_stream();
-    jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores}, sym, table, layers, step, clamp, receipt, merge_limit);
+    jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores}, sym, table, layers, step, clamp, receipt);
 }
 
 } // namespace deep_gemm
