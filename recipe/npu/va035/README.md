@@ -1,5 +1,7 @@
 # A5 单机 DeepSeek V4.1 Flash 1017 异步 DeepGEMM 离线调测
 
+> **端到端消融 B 专用快照**。此快照固定每次只领取一张票，沿用连续预投递和 8×5 回执格式。仅复现 4K 的 build、calibrate、benchmark，外层仍传上限 4。下文针对可归并版本的多票 smoke、调节归并宽度等说明不适用。
+
 这是待实机验证的 VA035 专用分支。运行前核对[镜像和构建依赖](../../../docs/installation.md#va035-offline-flash-experiment)以及[环境变量](../../../docs/configuration.md#va035-offline-flash-experiment)。
 A 使用 NPU 0–3，DP4、TP1、PCP1、DCP1。F 使用 NPU 4–7，静态 EP4，每层每卡 96 个路由专家。两组均为 PP1。仅运行文本 prefill，真实权重和 tokenizer，关闭 APC，输出一个 token。不要从通用服务入口启动。
 
