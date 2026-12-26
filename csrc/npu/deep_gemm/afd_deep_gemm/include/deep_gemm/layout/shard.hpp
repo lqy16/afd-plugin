@@ -13,4 +13,7 @@ constexpr __aicore__ uint32_t band_rows(uint32_t n, uint32_t d) {
 constexpr __aicore__ uint32_t band_of(uint32_t token, uint32_t n) {
     return (token >= first_row(n, 1)) + (token >= first_row(n, 2)) + (token >= first_row(n, 3));
 }
+constexpr __aicore__ uint32_t band_result(uint32_t token, uint32_t n, uint32_t d, uint32_t expert_slot) {
+    return expert_slot * band_rows(n, d) + token - first_row(n, d);
+}
 } // namespace deep_gemm::mega_moe::split

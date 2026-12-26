@@ -6,20 +6,21 @@
 namespace deep_gemm::mega_moe::async_attn_recv {
 using namespace split;
 
-__aicore__ inline void wait_for_owner_writes(layout::SymBuffer sym, uint32_t slot, uint64_t tag) {
-    const auto ctl = control(local_base(sym));
-    for (uint32_t f = 0; f < kOwners; ++f) {
-        const auto ack = &ctl->done[slot][f].value;
-        comm::wait_until([&]() __aicore__ {
-            if (asc_load_dev(ack) == tag)
-                return true;
-            comm::backoff();
-            return false;
-        }, [&]() __aicore__ {
-            __asc_aicore::printf("Recv timeout A=%u slot=%u F=%u tag=%llu observed=%llu\n",
-                                 sym.rank_idx, slot, f, tag, asc_load_dev(ack));
-        });
-    }
+__aicore__ inline void wait_for_return(layout::SymBuffer sym, uint32_t slot, uint64_t tag) {
+    const auto mail = &control(local_base(sym))->mail;
+    comm::wait_until([&]() __aicore__ {
+        if (asc_load_dev(&mail->slot[slot].ready.value) == tag)
+            return true;
+        const auto error = asc_load_dev(&mail->error.value);
+        if (error) {
+            __asc_aicore::printf("ShardReturn failed A=%u slot=%u code=%llu\n", sym.rank_idx, slot, error);
+            trap();
+        }
+        comm::backoff();
+        return false;
+    }, [&]() __aicore__ {
+        __asc_aicore::printf("ShardReturn timeout A=%u slot=%u tag=%llu\n", sym.rank_idx, slot, tag);
+    });
     asc_sync_data_barrier(DSB_DDR);
 }
 } // namespace deep_gemm::mega_moe::async_attn_recv

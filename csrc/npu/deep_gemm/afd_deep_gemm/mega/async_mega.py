@@ -25,7 +25,7 @@ from .. import _C
 MAX_GENERATION = (1 << 32) - 1
 DEFAULT_CLAMP = 10.0
 SOURCE_ORDERS = ("contiguous", "interleaved")
-COMBINE_TRANSPORTS = ("mte", "urma")
+COMBINE_TRANSPORTS = ("urma",)
 Pair = tuple[torch.Tensor, torch.Tensor]
 Layer = tuple[Pair, Pair]
 
@@ -40,7 +40,7 @@ def profile_enabled() -> bool:
 def selected_transport(override: str | None) -> str:
     if override is not None:
         return override
-    return os.environ.get("AFD_DG_COMBINE_TRANSPORT", "mte")
+    return os.environ.get("AFD_DG_COMBINE_TRANSPORT", "urma")
 
 
 class Inputs(NamedTuple):
@@ -87,6 +87,7 @@ class AsyncMegaBuffer:
         attn_ranks_per_dp: int = 1,
         clamp: float = DEFAULT_CLAMP,
         union_store: dist.Store | None = None,
+        attention_group: dist.ProcessGroup | None = None,
         source_order: str | None = None,
         combine_transport: str | None = None,
     ):
@@ -99,11 +100,11 @@ class AsyncMegaBuffer:
         # host collective or environment lookup in Send, FFN or Recv.
         width = attn_ranks_per_dp
         if source_order is None:
-            source_order = os.environ.get("AFD_DG_SOURCE_ORDER", "contiguous")
+            source_order = os.environ.get("AFD_DG_SOURCE_ORDER", "interleaved")
         transport = selected_transport(combine_transport)
         self.ffn_profile = profile_enabled()
         config = [
-            1 + int(self.ffn_profile),
+            3 + int(self.ffn_profile),
             width if type(width) is int and width in (1, 2, 4) else 0,
             SOURCE_ORDERS.index(source_order) + 1
             if source_order in SOURCE_ORDERS
@@ -147,6 +148,9 @@ class AsyncMegaBuffer:
         self.endpoint.interleaved = source_order == "interleaved"
         if transport == "urma":
             self.endpoint.init_urma(self._exchange_ports)
+        self.return_stream = None
+        self.return_limit = self.return_issued = 0
+        self.a_group = attention_group
         self.slots = (
             [Slot(Inputs(*self.endpoint.inputs(i))) for i in range(SLOTS)]
             if self.rank < ATTENTION
@@ -158,6 +162,31 @@ class AsyncMegaBuffer:
         self.closed = False
         torch.npu.synchronize()
         self._barrier("registered")
+        # The eight-rank URMA registration is shared by Send and FFN.
+        # Use the four-A bootstrap only for the independent CCU communicator.
+        if union_store is None:
+            self.a_group = dist.new_group(ranks=list(range(ATTENTION)), backend="hccl")
+            if self.rank < ATTENTION:
+                dist.all_reduce(local, group=self.a_group)
+                torch.npu.synchronize()
+                a_name = self.a_group._get_backend(
+                    torch.device("npu")
+                ).get_hccl_comm_name(self.rank)
+        elif self.rank < ATTENTION:
+            if (
+                attention_group is None
+                or attention_group.rank() != self.rank
+                or attention_group.size() != ATTENTION
+            ):
+                raise ValueError("Expected an ordered four-rank A group")
+            a_name = attention_group._get_backend(
+                torch.device("npu")
+            ).get_hccl_comm_name(self.rank, init_comm=True)
+        if self.rank < ATTENTION:
+            from .async_shard_return import ReturnService
+
+            self.return_service = ReturnService(self, [a_name])
+        self._barrier("returns")
 
     def _exchange_ports(self, port: int) -> list[int]:
         # VA035 has two default process groups, so the port exchange must
@@ -178,6 +207,20 @@ class AsyncMegaBuffer:
         keys = [f"dg/{phase}/{i}" for i in range(self.group.size())]
         self.union_store.set(keys[self.rank], "1")
         self.union_store.wait(keys)
+
+    def join_return(self) -> tuple[int, int]:
+        if (
+            self.return_stream is None
+            or not self.return_limit
+            or self.return_limit != self.return_issued
+        ):
+            raise RuntimeError("Only join a fully submitted finite return service")
+        self.return_stream.synchronize()
+        a, b, error = self.endpoint.return_state()
+        if error:
+            raise RuntimeError(f"ShardReturn failure {error}")
+        self.return_stream = None
+        return a, b
 
     def dp_members(self, dp: int) -> tuple[int, ...]:
         """Physical A ranks for an FFN logical queue's DP."""
@@ -230,7 +273,16 @@ class AsyncMegaBuffer:
             for s in self.slots:
                 if s.last is not None:
                     stream.wait_event(s.last)
+            if self.return_stream is not None and self.return_limit:
+                self.join_return()
             self.endpoint.send(0, 0)
         torch.npu.synchronize()
+        if self.rank < ATTENTION:
+            a, b, error = self.endpoint.return_state()
+            if error or [a >> 32, b >> 32] != [s.generation for s in self.slots]:
+                raise RuntimeError("Incomplete shard returns")
+            self.return_stream = None
         self._barrier("finished")
+        if self.rank < ATTENTION:
+            self.return_service.close()
         self.closed = True

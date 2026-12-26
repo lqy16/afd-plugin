@@ -192,7 +192,8 @@ def smoke_exchange(connector):
             topk_ids=ids,
             topk_weights=scores,
         )
-    torch.npu.synchronize()
+    # ShardReturn waits for F, which waits for this producer-only fence.
+    torch.npu.current_stream().synchronize()
     connector.store.set(f"smoke_ready/{RANK}", "1")
     other = connector.recv_ffn_output(ubatch_idx=1)
     second = connector.recv_ffn_output(ubatch_idx=0)

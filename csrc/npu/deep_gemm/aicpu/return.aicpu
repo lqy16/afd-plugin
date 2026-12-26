@@ -1,0 +1,50 @@
+#include <aicpu_api.h>
+#include <deep_gemm/layout/return_wire.hpp>
+#include <time.h>
+
+namespace {
+using namespace dg_return;
+uint64_t load(const Flag& f) {
+    return __atomic_load_n(&f.value, __ATOMIC_ACQUIRE);
+}
+void publish(Flag& f, uint64_t value) {
+    __atomic_store_n(&f.value, value, __ATOMIC_RELEASE);
+    AscendC::DataStoreBarrier();
+}
+uint64_t now_us() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return uint64_t(ts.tv_sec) * 1000000 + ts.tv_nsec / 1000;
+}
+} // namespace
+
+// The completion invocation is ordered behind the built-in AICPU BatchGet
+// tasks on the *same* stream. No access to another engine's CQ or doorbell.
+extern "C" __global__ __aicpu__ uint32_t DgShardReturn(void* args) {
+    const auto& cmd = *static_cast<const Command*>(args);
+    auto& m = *reinterpret_cast<Mailbox*>(cmd.base);
+    auto& s = m.slot[cmd.slot];
+    if (cmd.complete) {
+        if (load(s.granted) != cmd.tag || load(m.error)) return 1;
+        asm volatile("dmb sy" ::: "memory");
+        publish(s.ready,cmd.tag);
+        return 0;
+    }
+    const auto start = now_us();
+    for (;;) {
+        bool all = load(s.requested) == cmd.tag;
+        for (auto& f : m.done[cmd.slot]) all &= load(f) == cmd.tag;
+        if (all && (load(s.ready)>>32)+1 == (cmd.tag>>32)) {
+            publish(s.granted,cmd.tag);
+            return 0;
+        }
+        if (load(m.stop) || load(m.error) || now_us()-start > uint64_t(cmd.timeout_s)*1000000) {
+            publish(m.error, 1+cmd.slot);
+            return 1;
+        }
+        if (cmd.poll_us) {
+            const timespec pause{0,static_cast<long>(cmd.poll_us)*1000};
+            nanosleep(&pause,nullptr);
+        }
+    }
+}

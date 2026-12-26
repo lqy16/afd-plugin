@@ -3,6 +3,7 @@
 #include <deep_gemm/layout/async_capacity.hpp>
 #include <deep_gemm/layout/mega_moe.hpp>
 #include <deep_gemm/layout/shard.hpp>
+#include <deep_gemm/layout/return_wire.hpp>
 
 namespace deep_gemm::mega_moe::split {
 
@@ -56,7 +57,7 @@ constexpr __aicore__ uint32_t physical_lane(uint32_t logical, uint32_t member) {
 struct alignas(kL2SectorBytes) Flag { uint64_t value; };
 
 struct Control {
-    Flag done[kSlots][kOwners];  // A: all writes and input reads retired
+    dg_return::Mailbox mail; // Must be first; also consumed by AICPU.
     Flag posted[kLanes];        // F: producer owns one cell until its matching done
     Flag closed[kAttention];
     Flag consumed[kLanes];      // F: physical tags retained for per-member acknowledgements
@@ -87,7 +88,10 @@ constexpr uint32_t kForeignRows = kBandRows * (kAttention - 1);
 struct InputLocation {
     uint32_t lane, row;
 };
-// Only Dispatch uses this physical address. Combine always uses the source lane.
+constexpr uint32_t kBandRoutes = kBandRows * kTopK;
+static_assert(__builtin_offsetof(Control, mail) == 0);
+static_assert(kOwners == dg_return::owners && kSlots == dg_return::slots && kAttention == dg_return::peers + 1);
+// Dispatch and Combine have the same physical owner and DBO slot.
 constexpr __aicore__ InputLocation input_location(uint32_t source, uint32_t token, uint32_t n) {
     const uint32_t d = band_of(token, n);
     return {(source + d * kSlots) % kLanes,
@@ -101,9 +105,15 @@ struct ForeignInput {
 constexpr ForeignInput kInScratch(kA.routed.l1_acts.data.offset);
 constexpr bool kFitsScratch = kInScratch.end <= kA.combine_input.offset;
 constexpr ForeignInput kForeign(kFitsScratch ? kA.routed.l1_acts.data.offset : kA.num_aligned_bytes);
-constexpr uint64_t kSlotBytes = kFitsScratch ? kA.num_aligned_bytes :
-    aligned(kForeign.end, layout::kNumBufferAlignmentBytes);
-static_assert(kForeign.end <= kSlotBytes);
+// Reuse R10's local stage. On a larger build append it to the registered
+// window, so both operands of every AI CPU READ are in HCCL memory.
+constexpr uint64_t kStageBytes = uint64_t{kForeignRows} * kTopK * kHidden * sizeof(uint16_t);
+constexpr uint64_t kTail = aligned(kForeign.end, layout::kNumBufferAlignmentBytes);
+constexpr bool kInlineStage = kFitsScratch && kTail + kStageBytes <= kA.combine_input.offset;
+constexpr uint64_t kStageOffset = kInlineStage ? kTail : (kFitsScratch ? kA.num_aligned_bytes : kTail);
+constexpr uint64_t kSlotBytes = kInlineStage ? kA.num_aligned_bytes :
+    aligned(kStageOffset + kStageBytes, layout::kNumBufferAlignmentBytes);
+static_assert(kForeign.end <= kStageOffset && kStageOffset + kStageBytes <= kSlotBytes);
 constexpr uint64_t kABytes = kStart + kSlots * kSlotBytes;
 constexpr uint64_t kMaxFBytes = kFBytes<1> > kFBytes<4> ? kFBytes<1> : kFBytes<4>;
 constexpr uint64_t kBytes = aligned(kABytes > kMaxFBytes ? kABytes : kMaxFBytes, 2ull << 20);

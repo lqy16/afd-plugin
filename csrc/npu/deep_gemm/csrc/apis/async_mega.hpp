@@ -10,6 +10,29 @@ static void register_apis(py::module_& m) {
     py::class_<Endpoint>(m, "_AsyncEndpoint", py::module_local())
         .def(py::init<uint32_t, const std::string&, float, uint32_t>())
         .def("init_urma", &Endpoint::init_urma)
+        .def("return_args", [](Endpoint& ep, uint32_t jobs, uint32_t delay, uint32_t timeout) {
+            dg_return::Params p{};
+            p.base = reinterpret_cast<uint64_t>(ep.handle.buffer.data_ptr());
+            p.region_bytes = kBytes;
+            p.row_bytes = kTopK * kHidden * sizeof(uint16_t);
+            p.capacity = kCapacity;
+            p.mask = kRowMask;
+            for (uint32_t i = 0; i < kSlots; ++i) {
+                p.output[i] = slot_offset(i) + kA.combine_input.offset;
+                p.stage[i] = slot_offset(i) + kStageOffset;
+            }
+            DJ_HOST_ASSERT(ep.rank < kAttention && timeout > 0 && timeout <= 300 && delay <= 10000);
+            p.jobs = jobs;
+            p.poll_us = delay;
+            p.timeout_s = timeout;
+            return py::bytes(reinterpret_cast<const char*>(&p), sizeof(p));
+        })
+        .def("return_state", [](Endpoint& ep) {
+            DJ_HOST_ASSERT(ep.rank < kAttention);
+            dg_return::Mailbox m{};
+            DJ_ACL_CHECK(aclrtMemcpy(&m, sizeof(m), ep.handle.buffer.data_ptr(), sizeof(m), ACL_MEMCPY_DEVICE_TO_HOST));
+            return py::make_tuple(m.slot[0].ready.value,m.slot[1].ready.value,m.error.value);
+        })
         .def("inputs", &Endpoint::inputs)
         .def("bind", &Endpoint::bind)
         .def("send", &async_attn_send::send)
@@ -26,7 +49,7 @@ static void register_apis(py::module_& m) {
     m.attr("_async_workspace_bytes") = py::make_tuple(kABytes, kFBytes<1>, kFBytes<2>, kFBytes<4>);
     m.def("_async_ticket", &ticket);
     m.def("_precompile_async", [](const std::string& version, const std::string& root, int arch, uint32_t width, bool urma, bool profile) {
-        DJ_HOST_ASSERT(arch > 0 && valid_width(width));
+        DJ_HOST_ASSERT(arch > 0 && valid_width(width) && urma);
         auto compiler = make_jit(version, root, arch);
         py::dict entries;
         for (const auto& [name, code] : {

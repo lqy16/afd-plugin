@@ -642,7 +642,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
             const uint32_t src_token_idx = token_topk_idx / kConfig.num_topk;
 
             // Apply the physical stripe only after Nova's source permutation.
-            // Keep (member, token_topk_idx) unchanged for direct F->A Combine.
+            // Derive the return address from the original physical lane and actual length.
 #if AFD_DG_URMA_COMBINE
             const uint32_t source = member_lane<Group>(selection, member);
             const auto loc = input_location(source, src_token_idx, lengths[member]);
@@ -673,11 +673,21 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
                           kConfig.num_input_sf_pairs * sizeof(int16_t), kWriteThroughShare);
             notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
 
+#if AFD_DG_URMA_COMBINE
+            // Every destination reserves one interval per *relative* band.
+            // Keep the slot bit in the physical lane, even in a two-slot claim.
+            const auto d = band_of(src_token_idx, lengths[member]);
+            const uint32_t combine_m_idx = d * kBandRoutes +
+                band_result(src_token_idx, lengths[member], d, token_topk_idx % kTopK);
+            const uint32_t output_lane = loc.lane;
+#else
             const uint64_t combine_m_idx = kConfig.get_combine_m_idx(token_topk_idx % kConfig.num_topk, src_token_idx);
+            const uint32_t output_lane = member;
+#endif
 
             // Copy route weights as FP32 bits while DMA runs
             asc_store_dev(kWorkspace.routed.topk_weights.template get_ptr<uint32_t>(buffer, pool_m_idx), static_cast<uint32_t>(token_metadata >> 32));
-            asc_store_dev(kWorkspace.routed.src_metadata.get_ptr(buffer, pool_m_idx), static_cast<uint32_t>(combine_m_idx) | (member << 24));
+            asc_store_dev(kWorkspace.routed.src_metadata.get_ptr(buffer, pool_m_idx), static_cast<uint32_t>(combine_m_idx) | (output_lane << 24));
         }
 
         if constexpr (kProfile) {
@@ -864,7 +874,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
 
 #if AFD_DG_URMA_COMBINE
             // URMA needs a registered peer-relative offset, not a UBMEM VA.
-            const uint32_t lane = member_lane<Group>(selection, combine_metadata >> 24);
+            const uint32_t lane = combine_metadata >> 24;
             constexpr uint32_t row_bytes = kHidden * sizeof(bfloat16_t);
             const uint64_t dst_offset = slot_offset(lane % kSlots) + kA.combine_input.offset +
                                         static_cast<uint64_t>(combine_m_idx) * row_bytes;
@@ -1019,7 +1029,7 @@ __global__ __mix__(1, 2) void async_mega_ffn_impl(layout::SymBuffer sym, __gm__ 
                 const uint32_t src = member_lane<CP>(selection, m);
                 const auto source = peer(sym, src / kSlots);
                 const uint64_t member_tag = kSources<CP> == 1 ? tag : asc_load_dev(&ctl->consumed[src].value);
-                asc_store_dev(&control(source)->done[src % kSlots][owner].value, member_tag);
+                asc_store_dev(&control(source)->mail.done[src % kSlots][owner].value, member_tag);
             }
             asc_sync_data_barrier(DSB_DDR);
         }

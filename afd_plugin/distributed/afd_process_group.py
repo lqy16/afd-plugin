@@ -71,6 +71,7 @@ def init_afd_process_group(
     timeout: timedelta,
     pg_options: Any | None = None,
     store_callback: Callable[[Store], None] | None = None,
+    parent_store: Store | None = None,
 ) -> ProcessGroup:
     """Create a plugin-owned process group without patching vLLM source.
 
@@ -79,7 +80,9 @@ def init_afd_process_group(
     unavailable.
     """
 
-    if (
+    if parent_store is not None:
+        store = parent_store
+    elif (
         os.environ.get("AFD_VA035_OFFLINE") == "1"
         and group_name == "afd_mega"
         and init_method.startswith("tcp://")

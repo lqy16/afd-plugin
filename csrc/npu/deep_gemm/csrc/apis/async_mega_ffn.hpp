@@ -8,6 +8,7 @@ namespace deep_gemm::mega_moe::async_mega_ffn {
 static void step(split::Endpoint& ep, uint64_t serial, const std::optional<torch::Tensor>& receipt,
                  const std::optional<torch::Tensor>& profile) {
     DJ_HOST_ASSERT(ep.rank >= split::kAttention && serial > 0 && !ep.layers.empty());
+    DJ_HOST_ASSERT(ep.combine_channels != nullptr);
     if (receipt) {
         DJ_HOST_ASSERT(receipt->device() == ep.handle.buffer.device() && receipt->scalar_type() == torch::kInt32);
         const auto records = ep.width == 1 ? split::kMergeCapacity : 1u;

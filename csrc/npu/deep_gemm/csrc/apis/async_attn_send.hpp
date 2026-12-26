@@ -6,6 +6,7 @@
 namespace deep_gemm::mega_moe::async_attn_send {
 
 static void send(split::Endpoint& ep, uint32_t slot, uint64_t tag) {
+    DJ_HOST_ASSERT(ep.combine_channels != nullptr);
     if (tag != 0)
         ep.check_ticket(slot, tag);
     else

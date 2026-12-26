@@ -278,3 +278,10 @@ R=$(ls -td ../afd_va035_runs/*/ | head -1)
 tail -40 "$R/run.log"
 grep -Eh 'AFD_UNION_OK|AFD_READY|AFD_A_MODEL_OK|F_LOAD|Error:|Exception:' "$R"/[AF].log | tail -30
 ```
+
+### Nova URMA sharded return builds
+
+For this experimental branch see [Nova return](../../../csrc/npu/deep_gemm/NOVA_RETURN.md).
+Use `AFD_DG_COMBINE_TRANSPORT=urma`, `AFD_DG_SOURCE_ORDER=interleaved` and
+`AFD_DG_MERGE_LIMIT=8` (or 1 for a single ticket). Rebuild in this checkout
+before running. The CCU shared object is a separate build product.

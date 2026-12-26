@@ -431,3 +431,12 @@ This document uses CUDA/Ascend for backend
 mechanisms and preserves GPU/NPU where it appears in public names, environment
 variables, or test markers. See
 [#129](https://github.com/vllm-project/afd-plugin/issues/129).
+
+### Nova four-operation experimental branch
+
+The A5 URMA path in `csrc/npu/deep_gemm/**` owns both the eight-rank
+URMA queues and the two per-slot CCU return streams. The CP1 VA035
+connector supplies the four-A bootstrap and starts ShardReturn. All F
+owners must retire their WRITEs before publishing a member's original
+ticket. An AICPU gate checks those four tickets and a second AICPU task
+publishes readiness after the CCU READs. See the [operator notes](../../../csrc/npu/deep_gemm/NOVA_RETURN.md).

@@ -213,6 +213,8 @@ def preflight(native):
             dg._C._async_dims,
         )
         kernels = dg.precompile_async(arch=3510, attn_ranks_per_dp=1)
+        return_lib = Path(dg.__file__).resolve().parents[1] / "build/return-ccu/libdg_shard_return.so"
+        check(callable(dg.async_shard_return) and return_lib.is_file(), "Missing CCU ShardReturn")
         for op in ("async_attn_send", "async_attn_recv", "async_mega_ffn"):
             check(
                 callable(getattr(dg, op)) and (kernels[op] / "kernel.o").is_file(),

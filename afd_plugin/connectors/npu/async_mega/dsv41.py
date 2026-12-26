@@ -19,6 +19,7 @@ from afd_plugin.connectors.base import AFDConnectorBase
 from afd_plugin.connectors.metadata import AFDTransferContext, AFDTransferMetadata
 from afd_plugin.distributed.afd_process_group import (
     DefaultProcessGroupSwitcher,
+    create_hccl_process_group_options,
     init_afd_process_group,
 )
 
@@ -86,6 +87,7 @@ class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
         self.capacity = (self.mbt + 1) // 2
         self.buffer: AsyncMegaBuffer | None = None
         self.weights: dict[int, Layer] = {}
+        self.a_group = None
         self.pending: list[Ticket | None] = [None, None]
         self.force_eplb_ids: torch.Tensor | None = None
         self.abort = threading.Event()
@@ -107,7 +109,7 @@ class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
 
         self.ops = dg
         self.merge_capacity = dg._C._async_merge_capacity
-        self.merge_limit = int(os.environ.get("AFD_DG_MERGE_LIMIT", "4"))
+        self.merge_limit = int(os.environ.get("AFD_DG_MERGE_LIMIT", "8"))
         max_mbt = dg._C._async_max_mbt
         if not 1 <= self.mbt <= max_mbt <= 2 * spec.CAPACITY:
             raise ValueError(f"Invalid MBT {self.mbt} for DG build maximum {max_mbt}")
@@ -156,15 +158,32 @@ class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
             store_callback=startup,
         )
         try:
+            # Use a dedicated four-A bootstrap for CCU. The union still serves
+            # both URMA Send and URMA Combine via its store-based handshake.
+            if self.attention:
+                self.a_group = init_afd_process_group(
+                    backend="hccl",
+                    init_method="",
+                    world_size=self.attn_size,
+                    rank=self.role_rank,
+                    group_name="afd_urma_a",
+                    timeout=STARTUP_TIMEOUT,
+                    pg_options=create_hccl_process_group_options(48),
+                    parent_store=self.store,
+                )
             with DefaultProcessGroupSwitcher(dist.group.WORLD, group):
                 self.buffer = dg.AsyncMegaBuffer(
-                    group, attn_ranks_per_dp=1, clamp=self.clamp, union_store=self.store
+                    group, attn_ranks_per_dp=1, clamp=self.clamp,
+                    union_store=self.store, attention_group=self.a_group,
                 )
                 self.source_order = self.buffer.source_order
                 self.combine_transport = self.buffer.combine_transport
                 if not self.attention:
                     self.buffer.endpoint.set_merge_limit(self.merge_limit)
                 self.buffer.bind_weights([self.weights[i] for i in self.layer_slots])
+            if self.attention:
+                dg.async_shard_return(self.buffer)
+                print("RETURN_ARMED", self.world_rank, "URMA_CCU", flush=True)
             self.weights.clear()
             if self.attention and self.use_router_config:
                 self._prepare_router()
@@ -174,6 +193,12 @@ class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
             wait_for_mega_peers(self.store, "bound", self.world_rank, group.size())
         except Exception as exc:
             self.buffer = None
+            if self.a_group is not None:
+                try:
+                    dist.destroy_process_group(self.a_group)
+                except Exception as cleanup_error:
+                    exc.add_note(f"A group cleanup failed: {cleanup_error}")
+                self.a_group = None
             try:
                 dist.destroy_process_group(group)
             except Exception as cleanup_error:
@@ -364,5 +389,8 @@ class DSV41AsyncMegaAFDConnector(AFDConnectorBase):
         with DefaultProcessGroupSwitcher(dist.group.WORLD, group):
             self.buffer.finish()
         self.buffer = None
+        if self.a_group is not None:
+            dist.destroy_process_group(self.a_group)
+            self.a_group = None
         wait_for_mega_peers(self.store, "drain", self.world_rank, group.size())
         dist.destroy_process_group(group)

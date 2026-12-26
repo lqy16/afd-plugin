@@ -86,6 +86,8 @@ __global__ __vector__ void async_attn_send_impl(layout::SymBuffer sym, uint32_t 
 #endif
     asc_sync_inter_wait(PIPE_S, kPublished);
     asc_sync_data_barrier(DSB_DDR);
+    if (core == 0)
+        asc_store_dev(&control(local_base(sym))->mail.slot[slot].requested.value, tag);
     if (core < kOwners) {
         auto dst = control(peer(sym, kAttention + core));
         asc_store_dev(&dst->posted[lane].value, tag);

@@ -26,6 +26,7 @@ from .mega.async_mega import (
     selected_transport,
 )
 from .mega.async_mega_ffn import async_mega_ffn
+from .mega.async_shard_return import async_shard_return
 
 __version__ = "0.1.6+afd.fd5d22d"
 _ROOT = str(Path(__file__).resolve().parent)
@@ -47,6 +48,7 @@ __all__ = [
     "Ticket",
     "async_attn_send",
     "async_mega_ffn",
+    "async_shard_return",
     "async_attn_recv",
 ]
 

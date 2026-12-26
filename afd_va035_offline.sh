@@ -18,10 +18,10 @@ if [[ ${2:-} != inside ]]; then
         -e AFD_MAX_MBT="${AFD_MAX_MBT:-8192}" \
         -e AFD_MBT="${AFD_MBT:-8192}" -e NATIVE_MBT="${NATIVE_MBT:-4096}" \
         -e INPUT_LEN="${INPUT_LEN:-4096}" -e DP_INPUT_LENS="${DP_INPUT_LENS:-}" \
-        -e AFD_DG_MERGE_LIMIT="${AFD_DG_MERGE_LIMIT:-4}" \
+        -e AFD_DG_MERGE_LIMIT="${AFD_DG_MERGE_LIMIT:-8}" \
         -e AFD_DG_FFN_PROFILE="${AFD_DG_FFN_PROFILE:-0}" \
-        -e AFD_DG_SOURCE_ORDER="${AFD_DG_SOURCE_ORDER:-contiguous}" \
-        -e AFD_DG_COMBINE_TRANSPORT="${AFD_DG_COMBINE_TRANSPORT:-mte}" \
+        -e AFD_DG_SOURCE_ORDER="${AFD_DG_SOURCE_ORDER:-interleaved}" \
+        -e AFD_DG_COMBINE_TRANSPORT="${AFD_DG_COMBINE_TRANSPORT:-urma}" \
         -e DP_BATCH_SIZES="${DP_BATCH_SIZES:-}" \
         -e AFD_STEPS="${AFD_STEPS:-120}" -e AFD_INITIAL_GIB="${AFD_INITIAL_GIB:-4}" \
         -e AFD_MARGIN_GIB="${AFD_MARGIN_GIB:-4}" -e MAX_JOBS="${MAX_JOBS:-8}" \
@@ -50,7 +50,9 @@ export PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
 export AFD_VA035_OFFLINE=1
 if [[ $mode != native-* ]]; then
     dg="$root/csrc/npu/deep_gemm"
-    active="$dg/build/va035-current"
+    active="$dg/build/va035-four-current"
+    export AFD_DG_COMBINE_TRANSPORT="${AFD_DG_COMBINE_TRANSPORT:-urma}"
+    [[ $AFD_DG_COMBINE_TRANSPORT == urma ]] || { echo "ShardReturn requires URMA"; exit 2; }
     if [[ $mode == build ]]; then
         max_mbt=${AFD_MAX_MBT:-8192}
         if [[ ! $max_mbt =~ ^[1-9][0-9]{0,5}$ ]] || (( max_mbt > 131072 )); then
@@ -63,7 +65,7 @@ if [[ $mode != native-* ]]; then
         build_dir="$dg/build/va035-max$max_mbt"
         mkdir -p "$build_dir"
         target=$(mktemp -d "$build_dir/extension.XXXXXXXX")
-        cp -R "$dg"/{csrc,third-party,setup.py,env.sh,build_async.sh} "$target/"
+        cp -R "$dg"/{csrc,third-party,setup.py,env.sh,build_async.sh,aicpu,build_return.sh} "$target/"
         mkdir "$target/afd_deep_gemm"
         cp -R "$dg"/afd_deep_gemm/{__init__.py,include,mega} "$target/afd_deep_gemm/"
         header="$target/afd_deep_gemm/include/deep_gemm/layout/async_capacity.hpp"
@@ -71,6 +73,7 @@ if [[ $mode != native-* ]]; then
         sed -i "s/kMaxMbt = 0;/kMaxMbt = $max_mbt;/" "$header"
         grep -q "kMaxMbt = $max_mbt;" "$header"
         grep -q "kCapacity = $capacity;" "$header"
+        bash "$target/build_return.sh"
         bash "$target/build_async.sh" | tee "$target/offline.log"
         grep -q '^ASYNC_BUILD_OK ' "$target/offline.log"
         # Publish only a successful build. Each run pins one extension and JIT cache.
@@ -80,9 +83,8 @@ if [[ $mode != native-* ]]; then
         exit
     fi
     export AFD_DG_FFN_PROFILE="${AFD_DG_FFN_PROFILE:-0}"
-    export AFD_DG_SOURCE_ORDER="${AFD_DG_SOURCE_ORDER:-contiguous}"
-    export AFD_DG_COMBINE_TRANSPORT="${AFD_DG_COMBINE_TRANSPORT:-mte}"
-    export AFD_DG_MERGE_LIMIT="${AFD_DG_MERGE_LIMIT:-4}"
+    export AFD_DG_SOURCE_ORDER="${AFD_DG_SOURCE_ORDER:-interleaved}"
+    export AFD_DG_MERGE_LIMIT="${AFD_DG_MERGE_LIMIT:-8}"
     if [[ ! $AFD_DG_MERGE_LIMIT =~ ^[1-8]$ ]]; then
         echo "AFD_DG_MERGE_LIMIT must be in 1..8" >&2
         exit 2
