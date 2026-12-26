@@ -9,12 +9,16 @@ case "$mode" in
   build|check|full|smoke|accuracy|calibrate|benchmark|profile|native-accuracy|native-benchmark) ;;
   *) echo "Unsupported VA035 mode $mode" >&2; exit 2 ;;
 esac
+# The relay runs directly inside the container and skips docker exec.
+export AFD_RUN_ROOT="${AFD_RUN_ROOT:-$root/../afd_va035_runs}"
+export AFD_INITIAL_GIB="${AFD_INITIAL_GIB:-4}" AFD_MARGIN_GIB="${AFD_MARGIN_GIB:-4}"
+export AFD_STEPS="${AFD_STEPS:-120}"
 if [[ ${2:-} != inside ]]; then
     container=${CONTAINER:-vllm035_dsv41}
     docker inspect --format '{{.Config.Image}} {{.State.Status}}' "$container"
     exec docker exec -i -w "$root" \
         -e MODEL_PATH="${MODEL_PATH:-/mnt/xds/sfs/DeepSeek-V4.1-Flash-1017/v1}" \
-        -e AFD_RUN_ROOT="${AFD_RUN_ROOT:-$root/../afd_va035_runs}" \
+        -e AFD_RUN_ROOT="$AFD_RUN_ROOT" \
         -e AFD_MAX_MBT="${AFD_MAX_MBT:-8192}" \
         -e AFD_MBT="${AFD_MBT:-8192}" -e NATIVE_MBT="${NATIVE_MBT:-4096}" \
         -e INPUT_LEN="${INPUT_LEN:-4096}" -e DP_INPUT_LENS="${DP_INPUT_LENS:-}" \
@@ -23,8 +27,8 @@ if [[ ${2:-} != inside ]]; then
         -e AFD_DG_SOURCE_ORDER="${AFD_DG_SOURCE_ORDER:-interleaved}" \
         -e AFD_DG_COMBINE_TRANSPORT="${AFD_DG_COMBINE_TRANSPORT:-urma}" \
         -e DP_BATCH_SIZES="${DP_BATCH_SIZES:-}" \
-        -e AFD_STEPS="${AFD_STEPS:-120}" -e AFD_INITIAL_GIB="${AFD_INITIAL_GIB:-4}" \
-        -e AFD_MARGIN_GIB="${AFD_MARGIN_GIB:-4}" -e MAX_JOBS="${MAX_JOBS:-8}" \
+        -e AFD_STEPS="$AFD_STEPS" -e AFD_INITIAL_GIB="$AFD_INITIAL_GIB" \
+        -e AFD_MARGIN_GIB="$AFD_MARGIN_GIB" -e MAX_JOBS="${MAX_JOBS:-8}" \
         "$container" bash ./afd_va035_offline.sh "$mode" inside
 fi
 set +e
