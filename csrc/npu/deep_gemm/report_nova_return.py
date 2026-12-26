@@ -34,7 +34,7 @@ def save(path, rows):
         w.writerows(rows)
 
 
-def trials(read, refs, variant, cp, t, limit):
+def trials(read, refs, variant, cp, t):
     parts = [read(f"{variant}-{cp}-{rank}.json") for rank in range(A + F)]
     grids = []
     for rank, part in enumerate(parts):
@@ -47,7 +47,7 @@ def trials(read, refs, variant, cp, t, limit):
             == refs[rank % A]["weights"]["shared" if rank < A else "routed"],
             "weights",
         )
-        grids.append(part["series"][f"{t}-{limit}"])
+        grids.append(part["series"][f"{t}-1"])
     require(len(set(p["workspace"] for p in parts)) == 1, "workspace")
     for g in zip(*grids, strict=True):
         frame = {(q["round"], q["trial"], q["ticks"], q["generation"]) for q in g}
@@ -57,7 +57,7 @@ def trials(read, refs, variant, cp, t, limit):
         # Both A slots issue one physical ticket per CP member. In fixed CP
         # modes each F returns one logical receipt for the entire CP group.
         logical = MAX_WIDTH // cp
-        expect = [logical // limit, logical, A * SLOTS * t * TOPK // F]
+        expect = [logical, logical, A * SLOTS * t * TOPK // F]
         require(all(q["counts"] == expect for q in g[A:]), "FFN claims")
         total = defaultdict(float)
         guards = []
@@ -80,7 +80,7 @@ def trials(read, refs, variant, cp, t, limit):
             variant=variant,
             cp=cp,
             T=t,
-            limit=limit,
+            limit=1,
             round=r,
             trial=i,
             delay_ms=delay / 1e6,
@@ -114,14 +114,14 @@ def report(archive, out):
         refs = [read(f"native-{a}.json") for a in range(A)]
         require(all(set(p["rows"]) == set(map(str, SIZES)) for p in refs), "EP4 oracle")
         for t in SIZES:
-            for cp, limit in [(1, 1), (1, 8), (2, 1), (4, 1)]:
+            for cp in (1, 2, 4):
                 meta = dict(
                     T=t,
                     shape=f"DP{A // cp}CP{cp}",
-                    limit=limit if cp == 1 else "static",
+                    limit=1 if cp == 1 else "static",
                 )
                 groups = {
-                    v: list(trials(read, refs, v, cp, t, limit)) for v in VARIANTS
+                    v: list(trials(read, refs, v, cp, t)) for v in VARIANTS
                 }
                 require(len(groups["four"]) == len(groups["nova"]) > 0, "length")
                 kept = []
@@ -179,8 +179,8 @@ def report(archive, out):
                         kept=len(g),
                         dropped=len(groups[v]) - len(g),
                         claims_per_F_pair=g[0]["claims"],
-                        logical_width=limit,
-                        physical_lanes_per_claim=cp * limit,
+                        logical_width=1,
+                        physical_lanes_per_claim=cp,
                         routes_per_F_per_claim=int(g[0]["routes_per_claim"]),
                         **metrics,
                         per_ffn_ms=metrics["ffn_ms"] * SLOTS / g[0]["claims"],
@@ -226,9 +226,9 @@ def report(archive, out):
         len(summaries),
         "cases",
         len(all_trials),
-        "total pairs",
-        sum(x["paired"] for x in all_trials),
-        "accepted pairs",
+        "dual-slot samples",
+        sum(x["paired"] for x in all_trials) // len(VARIANTS),
+        "matched Nova vs four pairs",
     )
 
 

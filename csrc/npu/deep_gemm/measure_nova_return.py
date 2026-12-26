@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Two same-layer slots: native EP4 oracle, Nova and Nova with ShardReturn."""
+"""Two independent same-layer slots, one logical request per FFN call: native EP4 oracle, Nova and Nova with ShardReturn."""
 
 import argparse
 import importlib
@@ -112,10 +112,9 @@ class Sweep:
                 m.record()
         sync()
 
-    def setup(self, rows, limit):
+    def setup(self, rows):
         self.rows = rows
-        self.limit = limit
-        self.claims = LANES // self.cp // limit
+        self.claims = LANES // self.cp
         self.record_count = LANES if self.cp == 1 else 1
         if self.a:
             self.outputs = []
@@ -128,7 +127,7 @@ class Sweep:
                 )
         else:
             if self.cp == 1:
-                self.ep.set_merge_limit(limit)
+                self.ep.set_merge_limit(1)
             self.receipts = torch.empty(
                 (self.claims, self.record_count, WORDS), device="npu", dtype=torch.int32
             )
@@ -147,7 +146,7 @@ class Sweep:
         seen = []
         for batch in data:
             valid = [v for v in batch if any(v)]
-            check(len(valid) == self.limit, f"bad width {data}")
+            check(len(valid) == 1, f"bad width {data}")
             seen.extend(valid)
         total = self.cp * self.rows
         expected = [
@@ -239,8 +238,8 @@ class Sweep:
         self.host.wait()
         return record
 
-    def one(self, n, limit, args):
-        self.setup(n, limit)
+    def one(self, n, args):
+        self.setup(n)
         self.integrated()
         for _ in range(3):
             self.step(TICKS[1])
@@ -296,23 +295,14 @@ def main(args):
             path=str(dg._C.__file__),
         )
         for n in ROWS:
-            for limit in (LANES, 1) if args.cp == 1 else (1,):
-                if not rank:
-                    print("START_CASE", args.variant, args.cp, n, limit, flush=True)
-                data["series"][f"{n}-{limit}"] = bench.one(n, limit, args)
-                (args.run / f"{args.variant}-{args.cp}-{rank}.json").write_text(
-                    json.dumps(data)
-                )
-                if not rank:
-                    print(
-                        "PASS_CASE",
-                        args.variant,
-                        args.cp,
-                        n,
-                        limit,
-                        "BF16+claims",
-                        flush=True,
-                    )
+            if not rank:
+                print("START_CASE", args.variant, args.cp, n, 1, flush=True)
+            data["series"][f"{n}-1"] = bench.one(n, args)
+            (args.run / f"{args.variant}-{args.cp}-{rank}.json").write_text(
+                json.dumps(data)
+            )
+            if not rank:
+                print("PASS_CASE", args.variant, args.cp, n, 1, "BF16+claims", flush=True)
         bench.buf.finish()
         if not rank:
             print("DONE", args.variant, args.cp, flush=True)

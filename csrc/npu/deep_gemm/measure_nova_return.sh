@@ -17,7 +17,7 @@ for dir in "$old" "$new";do
 done
 test -s "$new/build/return-ccu/libdg_shard_return.so"
 export OMP_NUM_THREADS=4 OMP_PROC_BIND=false PYTHONUNBUFFERED=1 TASK_QUEUE_ENABLE=0
-export HCCL_NPU_SOCKET_PORT_RANGE=auto AFD_DG_FFN_PROFILE=0
+export HCCL_NPU_SOCKET_PORT_RANGE=auto AFD_DG_FFN_PROFILE=0 AFD_DG_MERGE_LIMIT=1
 export AFD_DG_COMBINE_TRANSPORT=urma AFD_DG_SOURCE_ORDER=interleaved PYTHONSAFEPATH=1
 unset ASCEND_LAUNCH_BLOCKING
 run=$(mktemp -d "$PWD/build/return_cmp.XXXXXXXX")

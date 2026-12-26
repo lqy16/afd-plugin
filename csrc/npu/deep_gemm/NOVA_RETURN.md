@@ -38,11 +38,11 @@ oracle. Both 32K and 4K slots are checked against it. Explicit prefill
 and completion fences keep other roles outside each timing interval.
 The normal four-op API is exercised before timing with both return streams
 active. During timings ShardReturn starts after FFN and is charged separately
-per slot. CP1 tests a full same-layer pair on all four A ranks with limits 8
-and 1. The reference only accepts a dynamic limit for CP1. CP2 and CP4
-retain their native fixed group sizes. Results contain every F receipt
-count and measured launch delay. A saturated single layer does not
-predict the merge rate in a serving workload.
+per slot. Standalone tests always disable dynamic merging. Each F claim
+consumes one logical request. CP1 uses a limit of one. CP2 and CP4 keep
+their fixed groups. Each pair of slots requires eight, four, or two
+claims per F, respectively. The report only selects those unmerged records
+and checks actual claim counts. Framework merge settings are independent.
 
 Recompute the paired measurements with Python 3.12 on a CPU.
 
