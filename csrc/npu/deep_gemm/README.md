@@ -1,21 +1,16 @@
 # A5 同步 MegaMoE 基线
 
-本目录提供独立的 `afd_deep_gemm` 模块，供同步基线与拆分异步算子对照。它使用本目录下的 C++ 扩展、设备头文件和 Ascend JIT。[VA035 端到端实验](../../../recipe/npu/va035/README.md) 使用此模块的异步三算子，镜像中的 `deep_gemm` 继续提供 mHC 与 Gate。
+本目录提供独立的 `afd_deep_gemm` 模块，供同步基线与拆分异步算子对照。它使用本目录下的 C++ 扩展、设备头文件和 Ascend JIT。[VA035 端到端实验](../../../recipe/npu/va035/README.md) 使用此模块的异步四算子，镜像中的 `deep_gemm` 继续提供 mHC 与 Gate。
 
-异步三算子的编译方式与验证边界见 [ASYNC.md](ASYNC.md)。同步版提前归约的对照实验见 [REDUCTION_ABC.md](REDUCTION_ABC.md)。
+异步四算子的编译方式与验证边界见 [ASYNC.md](ASYNC.md)。同步版提前归约的对照实验见 [REDUCTION_ABC.md](REDUCTION_ABC.md)。
 
 ## 本分支的 URMA 输入分片
 
-在 74ce8f70 的基础上，`AFD_DG_COMBINE_TRANSPORT=urma` 同时开启 A 侧的输入分片。MTE 构建沿用原来的输入路径。原版 URMA 对照请使用 74ce8f70。切换版本后需要重建并重新校准。
-
-- 每个 A 保留本槽的完整输入供共享专家计算，按实际行数分四段。三个 AIV 分别向其他 A 写连续的 FP8 数据和 scale，等本槽的 URMA 完成后才发布给 F。两个 DBO 槽使用不同的本地队列。
-- F 先按原有规则归并同层票和选择来源。只在读取激活时使用该来源本次的行数和槽号定位物理分片。对称区优先复用 A 卡未使用的 routed scratch。四张 F 都结束后才允许原槽复用。
-- BF16 结果仍由 F 按原 token、TopK 位置和逻辑来源槽直接写回，不需要 A 间结果转发。下文谈及 Dispatch 不变的描述对应分片前的版本。
-- 从本目录执行 `g++ -std=c++20 -O2 -Iafd_deep_gemm/include check_input_shards.cpp -o /tmp/check_input_shards && /tmp/check_input_shards` 可以在 CPU 复核双槽地址及不同长度组合。
+[四算子协议和复现](NOVA_RETURN.md)适用于本分支。保留原版 `74ce8f70` 的动态归并和读取顺序，沿用 `4ddcb172` 的输入分片。每个 A 在发布前把另外三段激活和 scale 分发到对应的 A 卡。每个 F 按各自来源的实际行数和槽位确定分片，把 BF16 结果写回同一物理分片。源 A 的 ShardReturn 等四个 F 的完成标记，读回三段，再发布本槽的 ready 供 Recv 使用。
 
 ## URMA Combine
 
-`AFD_DG_COMBINE_TRANSPORT=mte` 保留原有 F 到 A 的 BF16 行回写。设置为 `urma` 后，F 卡的 AIV1 把本地输出环中每行的 GM 地址和目标偏移写成 URMA WRITE 描述符，交给 HCOMM 的 UBC_CTP 通道传输。目标偏移由 A 的槽号、Combine 缓冲区偏移和原始 token/TopK 行号计算。Dispatch、共享专家、归约和完成标志继续走原路径。两种模式都可以独立搭配 `AFD_DG_SOURCE_ORDER`。
+本分支仅支持 `AFD_DG_COMBINE_TRANSPORT=urma`。F 卡的 AIV1 向 UBC_CTP 队列提交 BF16 WRITE。
 
 - 初始化时八个端点在原有对称区上额外注册 URMA 内存。每个端点建立 32 条队列通道，F 上每个 AIV1 独占一条。无需再分配一份专家输出，通信队列本身会占用额外资源。
 - 每个 M 块提交一次描述符。每 16 个 M 块以及最后一组，用带 fence 的 NOP 确认先前的 WRITE 已完成。等完成记录期间，AIV1 仍可推进输入读取和激活计算。该组无数据的核直接报告完成。
@@ -33,9 +28,9 @@
 
 每张 F 先按轮转顺序选取一个就绪槽，再扫描其余物理槽一次，只合并相同权重层的已发布任务。下一次从首个槽的后继开始，避免持续跳过其他层。每个槽独立检查代号。归并时按专家累加各来源行数，未使用列重复末尾的累积值。输入地址和回写地址都由来源的 A rank 和槽号确定。每个来源完成后收到自己的原始票据。
 
-VA035 构建通过 `AFD_MAX_MBT` 确定单槽行数，按 8 个来源固定 CP1 工作区和回执布局。运行时 `AFD_MBT` 指定每个 A 的调度预算。`AFD_DG_MERGE_LIMIT` 默认 4，允许 1 到 8 的整数。FFN 启动时将上限作为内核参数传给 `claim`，达到上限就结束扫描。切换这两个运行参数可复用构建和 JIT 缓存。
+VA035 构建通过 `AFD_MAX_MBT` 确定单槽行数，按 8 个来源固定 CP1 工作区和回执布局。运行时 `AFD_MBT` 指定每个 A 的调度预算。`AFD_DG_MERGE_LIMIT` 默认 8，允许 1 到 8 的整数。FFN 启动时将上限作为内核参数传给 `claim`，达到上限就结束扫描。切换这两个运行参数可复用构建和 JIT 缓存。
 
-`AFD_DG_SOURCE_ORDER` 控制 F 拉取路由输入的顺序。默认 `contiguous` 沿用各来源按槽拼接的行号。`interleaved` 沿用 Native DG 的跨卡交错算法。每个专家独立统计总行数 M 和有数据的 A 卡数 R，同卡两个槽只计一次。取不小于 `ceil(M/R)` 且与 M 互质的最小步长 S，第 i 个计算行读取拼接后的第 `(i*S) % M` 行。仅有一张来源卡时保持连续。互质保证一个专家的每行恰好读取一次。
+`AFD_DG_SOURCE_ORDER` 控制 F 拉取路由输入的顺序。默认采用交错读取。`contiguous` 沿用各来源按槽拼接的行号。`interleaved` 沿用 Native DG 的跨卡交错算法。每个专家独立统计总行数 M 和有数据的 A 卡数 R，同卡两个槽只计一次。取不小于 `ceil(M/R)` 且与 M 互质的最小步长 S，第 i 个计算行读取拼接后的第 `(i*S) % M` 行。仅有一张来源卡时保持连续。互质保证一个专家的每行恰好读取一次。
 
 例如四张卡各贡献 64 行，M=256、S=65。前四个计算行分别读 A0 的第 0 行、A1 的第 1 行、A2 的第 2 行和 A3 的第 3 行。各来源不均衡时不保证严格轮转。归并成员、计算行数、通信方式和回执保持不变。每行携带对应的路由权重和原始回写地址，无需在 Combine 再做一次置换。连续访问有利于顺序读取 F 本地路由表，但表项中的 token 编号由路由决定，A 上的激活地址仍可能跳跃。交错访问把相邻计算行的请求分散到多张卡，每行 5120 字节的 FP8 激活仍连续读取。单算子对照见 [SWEEP.md](SWEEP.md)。
 

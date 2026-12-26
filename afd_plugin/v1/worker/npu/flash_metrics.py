@@ -14,6 +14,7 @@ GIB = 1 << 30
 PROMPT = 4096
 # Flash 1017 C1 needs 2048 candidate blocks of 8 tokens even for 4K prompts.
 MAX_MODEL_LEN = 16384
+MAX_INPUT_LEN = 32768
 A_RANKS = 4
 DG_MERGE_CAPACITY = 2 * A_RANKS
 TOTAL_CARDS = 8
@@ -32,6 +33,11 @@ class FlashWorkload:
     mbt: int
     lengths: tuple[int, ...]
     batches: tuple[int, ...]
+
+    @property
+    def context_limit(self) -> int:
+        # Preserve the 4K recipe, reserving one output block for long inputs.
+        return max(MAX_MODEL_LEN, max(self.lengths) + REPLAY_WINDOW)
 
     @property
     def slots(self) -> int:
@@ -61,12 +67,12 @@ class FlashWorkload:
         # Half a 128-row block still covers a full forced routing cycle
         # (64 rows x top-6 = 384 experts), including odd batch splits.
         if any(
-            n < REPLAY_WINDOW or n % REPLAY_WINDOW or n >= MAX_MODEL_LEN
+            n < REPLAY_WINDOW or n % REPLAY_WINDOW or n > MAX_INPUT_LEN
             for n in lengths
         ):
             raise ValueError(
                 f"INPUT_LEN and DP_INPUT_LENS must be positive multiples "
-                f"of {REPLAY_WINDOW} below {MAX_MODEL_LEN}"
+                f"of {REPLAY_WINDOW} at most {MAX_INPUT_LEN}"
             )
         if mbt < max(lengths):
             raise ValueError(f"{key} must fit the longest prompt")

@@ -23,7 +23,6 @@ from afd_plugin.v1.worker.npu.flash_metrics import (
     ASYNC_DEPTH,
     CUT,
     LAYERS,
-    MAX_MODEL_LEN,
     PROMPT,
     TOTAL_CARDS,
     FlashWorkload,
@@ -248,7 +247,7 @@ def options(native, force, workload: FlashWorkload):
             step_interval=1000000,
             communicator="torch_gloo",
         ),
-        max_model_len=MAX_MODEL_LEN,
+        max_model_len=workload.context_limit,
         max_num_batched_tokens=workload.mbt,
         max_num_seqs=workload.slots,
         block_size=128,
@@ -606,7 +605,7 @@ def run(mode, workload: FlashWorkload, abort: threading.Event):
         and effective["mbt"] == workload.mbt
         and effective["budget"] == batch * length
         and effective["slots"] == opts["max_num_seqs"]
-        and effective["max_model_len"] == MAX_MODEL_LEN
+        and effective["max_model_len"] == workload.context_limit
         and effective["chunked"] == opts["enable_chunked_prefill"]
         and p.enable_eplb == native
         and effective["backend"] == "deep_gemm_mega_moe"

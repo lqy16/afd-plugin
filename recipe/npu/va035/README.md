@@ -29,8 +29,8 @@ bash afd_va035_offline.sh build && bash afd_va035_offline.sh check
 脚本在宿主机通过 `docker exec` 调用容器。VA035 路径只构建仓内的 `afd_deep_gemm` 扩展和三个异步内核。镜像内的 `deep_gemm` 继续提供 mHC 和 BF16 Gate。无需安装 AFD OPP。请使用无空格的工作目录。
 
 - `build` 只读取容量参数 `AFD_MAX_MBT`，默认 8192，最大 131072。计划测 8K、16K、32K 时，准备阶段直接运行 `AFD_MAX_MBT=32768 bash afd_va035_offline.sh build`，后续共用这份构建。
-- 扩展和 JIT 缓存保存在 `csrc/npu/deep_gemm/build/va035-max<最大MBT>/`。构建成功后 `va035-current` 指向最新版本，每次运行启动时固定使用该版本。首次切换到此版本、更新算子源码或提高最大 MBT 时重新构建。
-- 运行时设置 `AFD_MBT` 和 `AFD_DG_MERGE_LIMIT`，默认分别为 8192 和 4。每个 A 的实际 MBT 受构建时指定的最大值约束。单槽物理行数按最大 MBT 的一半向上取整到 2 的幂，最小 4096，最大 65536。归并容量固定为 8。
+- 扩展和 JIT 缓存保存在 `csrc/npu/deep_gemm/build/va035-max<最大MBT>/`。构建成功后 `va035-four-current` 指向最新版本，每次运行启动时固定使用该版本。首次切换到此版本、更新算子源码或提高最大 MBT 时重新构建。
+- 运行时设置 `AFD_MBT` 和 `AFD_DG_MERGE_LIMIT`，默认分别为 8192 和 8。每个 A 的实际 MBT 受构建时指定的最大值约束。单槽物理行数按最大 MBT 的一半向上取整到 2 的幂，最小 4096，最大 65536。归并容量固定为 8。
 - `smoke` 和 `accuracy` 复用当前构建和运行时归并上限，固定使用 MBT 8192。要运行这两项，请将最大 MBT 设为至少 8192。
 - 推荐按 `build → check → full → benchmark` 顺序运行。需要定位单个阶段的问题时，可单独运行下文的各项检查。
 
@@ -50,13 +50,13 @@ bash afd_va035_offline.sh full && bash afd_va035_offline.sh benchmark
 
 Flash 1017 的 C1 索引候选覆盖 `2048 × 8 = 16384` 个 token。VA 9191355f 在
 `max_model_len` 小于该值时会禁用 MQA + DeepSelect，即使后端配置仍显示 `deep_select`。
-两组都设 `max_model_len=16384` 并开启 chunked prefill，以满足 vLLM 对上下文上限和调度预算的校验。
+4K 请求两组均设 `max_model_len=16384`，32K 请求两组均设 `max_model_len=32896` 并开启 chunked prefill，以满足 vLLM 对上下文上限和调度预算的校验。
 默认原生每个 DP 的预算为 4096，AFD 每个 A 的预算为 8192。两条 4K 请求能在同一步调度，
 AFD 的 DBO 再拆成两个 4096 行的微批。实测时仍检查实际行数。旧配置的原生结果和 KV 校准需重新生成。
 
 ## FFN 流水打点
 
-更新本版本后先重建一次扩展。运行时 `AFD_DG_FFN_PROFILE=1` 开启，`0` 关闭（默认）。支持 MTE 和 URMA 回写。首次切换会在预检阶段准备对应 JIT 内核。开关写入校准签名，切换后需重新校准。直接使用 `benchmark` 即可采集，不依赖 msprof，也无需改动 DP、TP 或 DBO。
+更新本版本后先重建一次扩展。运行时 `AFD_DG_FFN_PROFILE=1` 开启，`0` 关闭（默认）。本分支只支持 URMA 回写。首次切换会在预检阶段准备对应 JIT 内核。开关写入校准签名，切换后需重新校准。直接使用 `benchmark` 即可采集，不依赖 msprof，也无需改动 DP、TP 或 DBO。
 
 ```bash
 (
@@ -64,7 +64,7 @@ AFD 的 DBO 再拆成两个 4096 行的微批。实测时仍检查实际行数�
     unset DP_INPUT_LENS DP_BATCH_SIZES
     export AFD_MAX_MBT=32768 AFD_MBT=32768 INPUT_LEN=4096
     export AFD_DG_SOURCE_ORDER=interleaved AFD_DG_MERGE_LIMIT=4
-    export AFD_DG_COMBINE_TRANSPORT=mte AFD_DG_FFN_PROFILE=1
+    export AFD_DG_COMBINE_TRANSPORT=urma AFD_DG_FFN_PROFILE=1
     bash afd_va035_offline.sh build
     bash afd_va035_offline.sh full
     bash afd_va035_offline.sh benchmark
@@ -152,30 +152,11 @@ Native 各 rank 仍受每卡 MBT 约束。
 
 ## URMA Combine 对照
 
-`AFD_DG_COMBINE_TRANSPORT` 默认 `mte`，设为 `urma` 开启 F 到 A 的 URMA 结果回写，独立于归并宽度和读取顺序。需要八卡具备 UBC_CTP 链路及可用的 HCOMM 队列。八卡通过已有的 TCPStore 在启动时交换端口，运行中不增加主机集合通信。Native 对照保持原样。
-
-升级后通过 `build` 重建一次主机扩展。首次切换模式时预检会编译对应的 FFN 设备内核。内核签名和队列占用随传输方式改变，切换后先执行 `full` 或 `calibrate`，再运行独立的 `benchmark`。
-
-```bash
-(
-    set -e
-    unset DP_INPUT_LENS DP_BATCH_SIZES
-    export INPUT_LEN=4096 AFD_MBT=8192 AFD_DG_MERGE_LIMIT=4
-    export AFD_DG_SOURCE_ORDER=contiguous
-    AFD_MAX_MBT=8192 bash afd_va035_offline.sh build
-    for transport in mte urma; do
-        export AFD_DG_COMBINE_TRANSPORT="$transport"
-        bash afd_va035_offline.sh full
-        bash afd_va035_offline.sh benchmark
-    done
-)
-```
-
-确认 `summary.json` 和四份 `F*.json` 的 `combine_transport` 一致。先检查双槽回写和真实路由精度，再对照 `input_tps`、`dp_latency` 和 `steady_merge`。通道创建失败会报错，不能把失败的运行当作 MTE 样本。
+本分支固定使用 URMA Combine 和分片回读。与无分片 74ce8f70 对照时请使用独立检出和编译目录，避免复用对方的窗口与校准。详见[四算子说明](../../../csrc/npu/deep_gemm/NOVA_RETURN.md)。
 
 ## 跨卡交错读取对照
 
-`AFD_DG_SOURCE_ORDER` 默认 `contiguous`，按归并顺序读取每个来源。设置为 `interleaved` 后，F 在每个专家内部按 [Native DG 的互质步长](../../../csrc/npu/deep_gemm/README.md#va035-同层归并)交错拉取已领取的多张 A 卡的数据。同一张 A 的两个微批按一个物理来源计数。只收到一张 A 的数据时仍连续读取。无额外等待，不改变归并上限、工作区或通信协议。
+`AFD_DG_SOURCE_ORDER` 默认 `interleaved`。设为 `contiguous` 时按归并顺序读取每个来源。启用交错读取时，F 在每个专家内部按 [Native DG 的互质步长](../../../csrc/npu/deep_gemm/README.md#va035-同层归并)交错拉取已领取的多张 A 卡的数据。同一张 A 的两个微批按一个物理来源计数。只收到一张 A 的数据时仍连续读取。无额外等待，不改变归并上限、工作区或通信协议。
 
 升级后需重新构建一次。下面固定默认负载，先跑完整校验，再用相同的校准预算各测一次性能。两次 `benchmark` 独立启动。
 

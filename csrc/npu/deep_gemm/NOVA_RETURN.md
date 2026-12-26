@@ -43,3 +43,23 @@ and 1. The reference only accepts a dynamic limit for CP1. CP2 and CP4
 retain their native fixed group sizes. Results contain every F receipt
 count and measured launch delay. A saturated single layer does not
 predict the merge rate in a serving workload.
+
+Recompute the paired measurements with Python 3.12 on a CPU.
+
+```bash
+python3 -B report_nova_return.py /path/to/raw.zip --out results
+```
+
+The denominators are all Top6 routes from both slots of all four A
+ranks. Each phase is charged for its four participating cards. One pair
+is excluded on both paths if any stage was submitted too late. The
+reference column uses the historical uninstrumented native EP8 at the
+same rows per input card. The full cost charges ShardReturn including
+its gate, CCU READ and completion. The separate exclude_return column
+is a sensitivity calculation only. It removes the entire return service.
+The actual Send always includes its URMA scatter and completion fence.
+
+Framework settings for 4K are unchanged apart from the four-op path,
+interleaved order and the default merge limit. For 32K prefill use
+INPUT_LEN=32768, AFD_MBT=65536, NATIVE_MBT=32768 and AFD_MAX_MBT=65536.
+The shared context limit then becomes 32896 without a source edit.

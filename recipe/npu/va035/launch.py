@@ -20,7 +20,6 @@ from afd_plugin.v1.worker.npu.flash_metrics import (
     A_RANKS,
     DG_MERGE_CAPACITY,
     GIB,
-    MAX_MODEL_LEN,
     MIN_STEPS,
     PROMPT,
     TOTAL_CARDS,
@@ -229,8 +228,8 @@ def preflight(native):
     text = model.get("text_config", model)
     candidates = int(text["candidate_topk_blocks"]) * int(text["candidate_block_size"])
     check(
-        int(text["index_topk"]) <= candidates <= MAX_MODEL_LEN,
-        f"DeepSelect requires C1 candidate tokens {candidates} <= {MAX_MODEL_LEN}",
+        int(text["index_topk"]) <= candidates <= workload.context_limit,
+        f"DeepSelect requires C1 candidate tokens {candidates} <= {workload.context_limit}",
     )
     check(
         digest(MODEL / "tokenizer.json")
@@ -252,13 +251,14 @@ def preflight(native):
     ]
     if not native:
         paths.append(Path(dg._C.__file__).resolve())
+        paths.append(return_lib)
         paths.extend(dg_root.rglob("*.py"))
         paths.extend(path / "kernel.o" for path in kernels.values())
     signature = dict(
         manifest=manifest,
         model=str(MODEL.resolve()),
         config=config,
-        max_model_len=MAX_MODEL_LEN,
+        max_model_len=workload.context_limit,
         chunked_prefill=True,
         index=digest(index),
         tokenizer=digest(MODEL / "tokenizer.json"),
@@ -288,7 +288,7 @@ def preflight(native):
     check(all("950" in name for name in signature["hw"]), "Expected A5")
     save(RUN / "preflight.json", signature)
     print("CHECK_OK", len(files), "shards", signature["hw"][0], MODEL)
-    print("C1 candidate_tokens", candidates, "max_model_len", MAX_MODEL_LEN)
+    print("C1 candidate_tokens", candidates, "max_model_len", workload.context_limit)
 
 
 def check_heartbeats(started):

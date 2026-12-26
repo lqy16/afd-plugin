@@ -163,9 +163,9 @@ tokens for this mode. Run `benchmark` separately with the same settings.
 | --- | --- | --- |
 | `AFD_MAX_MBT` | 8192 | Build only. Maximum tokens per AFD Attention DP, up to 131072. Use at least 8192 for smoke and accuracy |
 | `AFD_DG_FFN_PROFILE` | 0 | Set to `1` for device pipeline counters on each F rank. Recalibrate after switching. See [sampling and interpretation](../csrc/npu/deep_gemm/SWEEP.md#ffn-流水打点). |
-| `AFD_DG_COMBINE_TRANSPORT` | mte | DG FFN return path. `mte` uses mapped UBMEM stores. `urma` requires UBC_CTP links and uses HCOMM queues. Set the same value on all ranks. Recalibrate after switching. |
-| `AFD_DG_SOURCE_ORDER` | contiguous | FFN input reads within each expert. `contiguous` follows the merged source list. `interleaved` uses the Native DG coprime stride across nonempty attention ranks. Set the same value on all ranks before startup. |
-| `AFD_DG_MERGE_LIMIT` | 4 | Runtime limit on ready same-layer tickets per FFN launch. Any integer from 1 through 8, with 1 for individual claims |
+| `AFD_DG_COMBINE_TRANSPORT` | urma | The Nova four-op experiment requires URMA. F writes each result to its A shard. AICPU gates CCU reads into the source slot. |
+| `AFD_DG_SOURCE_ORDER` | interleaved | FFN input reads within each expert. `contiguous` follows the merged source list. `interleaved` uses the Native DG coprime stride across nonempty attention ranks. Set the same value on all ranks before startup. |
+| `AFD_DG_MERGE_LIMIT` | 8 | Runtime limit on ready same-layer tickets per FFN launch. Any integer from 1 through 8, with 1 for individual claims |
 | `AFD_MBT` | 8192 | Runtime tokens per AFD Attention DP before the two-way split, bounded by the compiled maximum |
 | `NATIVE_MBT` | 4096 | Token capacity per native DP |
 | `INPUT_LEN` | 4096 | Tokens per request on every DP |
@@ -173,7 +173,7 @@ tokens for this mode. Run `benchmark` separately with the same settings.
 | `DP_BATCH_SIZES` | Unset | Comma-separated requests per real forward in DP rank order. Defaults to `floor(MBT / longest prompt)` on every rank |
 
 Use four entries for AFD or eight for native. Each length must be a positive
-multiple of 128 below 16384 for complete forced-routing cycles and context space
+multiple of 128 up to 32768 for complete forced-routing cycles and context space
 for one output token. Each request count must be positive and its product with
 the local input length must fit MBT. The scheduler issues that product per rank.
 All ranks reserve twice the largest request count for two in-flight batches.

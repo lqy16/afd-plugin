@@ -144,6 +144,16 @@ def test_invalid_load_rejected_before_launch(env, reason):
         FlashWorkload.parse(env, native=False)
 
 
+@pytest.mark.parametrize("native,mbt", [(False, 65536), (True, 32768)])
+def test_long_context_with_one_output_block(native, mbt):
+    budget = "NATIVE_MBT" if native else "AFD_MBT"
+    load = FlashWorkload.parse({budget: str(mbt), "INPUT_LEN": "32768"}, native=native)
+    assert load.context_limit == 32896
+    assert FlashWorkload.parse({}, native=native).context_limit == 16384
+    with pytest.raises(ValueError, match="INPUT_LEN"):
+        FlashWorkload.parse({budget: "65536", "INPUT_LEN": "32896"}, native=native)
+
+
 def test_different_lengths_and_batches_weight_completed_tokens_per_rank():
     plan = FlashWorkload.parse(
         {"DP_INPUT_LENS": "4096,2048,1024,512", "DP_BATCH_SIZES": "1,2,3,4"},
