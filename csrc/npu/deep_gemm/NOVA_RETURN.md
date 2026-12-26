@@ -27,3 +27,19 @@ AFD_DG_MERGE_LIMIT=8 bash afd_va035_offline.sh smoke inside
 The offline framework uses DP4CP1 + EP4. Set AFD_DG_MERGE_LIMIT=1 to
 disable merging. Widths 2 and 4 are static CP groups for standalone use.
 These builds require URMA. The old BatchGet experiment is not required.
+
+## Single-operator A/B
+
+Compile both this branch and a clean Nova 74ce8f70 reference with
+AFD_MAX_MBT=65536, URMA and interleaved order. With the eight cards free,
+run `bash measure_nova_return.sh /path/to/reference` here. This uses
+an isolated build in each checkout. Native EP4 is a full-output numerical
+oracle. Both 32K and 4K slots are checked against it. Explicit prefill
+and completion fences keep other roles outside each timing interval.
+The normal four-op API is exercised before timing with both return streams
+active. During timings ShardReturn starts after FFN and is charged separately
+per slot. CP1 tests a full same-layer pair on all four A ranks with limits 8
+and 1. The reference only accepts a dynamic limit for CP1. CP2 and CP4
+retain their native fixed group sizes. Results contain every F receipt
+count and measured launch delay. A saturated single layer does not
+predict the merge rate in a serving workload.
