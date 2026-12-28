@@ -127,7 +127,25 @@ def attention(mode, workload, abort):
         warm, work = paired(RANK)
     if RANK == 0:
         print("VAR START", mode, opts, flush=True)
-    llm = LLM(**opts)
+    if native:
+        # Pin just the device-synchronized SymmBuffer initialization fence
+        # (DeepGEMM fd5d22d8) to the same EP ranks on Gloo. Leave every
+        # HCCL transport, kernel and other torch.distributed call untouched.
+        from deep_gemm.mega import inference
+        from vllm.distributed.parallel_state import get_ep_group
+
+        def ep_fence(group):
+            ep = get_ep_group()
+            check(
+                group is ep.device_group and group.size() == ep.cpu_group.size(),
+                "unexpected EP group",
+            )
+            return dist.barrier(group=ep.cpu_group)
+
+        with patch.object(inference, "dist", SimpleNamespace(barrier=ep_fence)):
+            llm = LLM(**opts)
+    else:
+        llm = LLM(**opts)
     engine = llm.llm_engine
     cfg = engine.vllm_config
     core = engine.engine_core.engine_core
