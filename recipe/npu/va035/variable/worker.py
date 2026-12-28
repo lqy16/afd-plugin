@@ -119,6 +119,10 @@ def calibrate(engine, core, sp, tok):
 def attention(mode, workload, abort):
     native = mode == "native-apc"
     opts = engine_options(native, not native, workload)
+    # Accuracy reference uses the same static 384 logical experts as AFD.
+    if native:
+        opts["enable_eplb"] = False
+        opts.pop("eplb_config")
     opts.update(
         enable_prefix_caching=True, gpu_memory_utilization=0.85, disable_log_stats=False
     )
@@ -212,7 +216,8 @@ def attention(mode, workload, abort):
         and active["mbt"] == workload.mbt
         and active["dbo"] != native
         and active["force"] != native
-        and active["redundant"] == (32 if native else 0)
+        and active["redundant"] == 0
+        and not p.enable_eplb
         and active["attention"].endswith("FLASHMLA_MEGA_ATTN_DSV41")
         and active["backend"] == "deep_gemm_mega_moe",
         f"Bad engine config {active}",
