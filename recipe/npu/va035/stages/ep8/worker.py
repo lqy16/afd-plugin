@@ -11,6 +11,7 @@ from prefill_cache import reuse_swa_indices
 from jit_audit import jit_audit
 from functools import wraps
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from inputs import (
@@ -505,12 +506,31 @@ def main(rank, target):
         print("BENCH initializing native DP8 EP8", flush=True)
     from sync_capture import timing_runtime
 
+    # ### PATCH START: the existing APC startup fence for both EP8 kernels
+    # Both versions have completed the device sync before this sole barrier.
+    # Only replace inference.dist during the one-time SymmBuffer setup.
+    from vllm.distributed.parallel_state import get_ep_group
+
+    timed = os.environ.get("AFD_DG_SYNC_TIMING") == "1"
+    if timed:
+        from afd_deep_gemm.mega import inference
+    else:
+        from deep_gemm.mega import inference
+
+    def ep_fence(group):
+        ep = get_ep_group()
+        check(
+            group is ep.device_group and group.size() == ep.cpu_group.size(),
+            "Unexpected EP membership at init",
+        )
+        return dist.barrier(group=ep.cpu_group)
+
     with (
-        timing_runtime()
-        if os.environ.get("AFD_DG_SYNC_TIMING") == "1"
-        else nullcontext()
+        timing_runtime() if timed else nullcontext(),
+        patch.object(inference, "dist", SimpleNamespace(barrier=ep_fence)),
     ):
         llm = LLM(**options())
+    # ### PATCH END: startup only
     engine = llm.llm_engine
     core = engine.engine_core.engine_core
     runner = core.model_executor.driver_worker.worker.model_runner
