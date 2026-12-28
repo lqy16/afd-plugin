@@ -163,6 +163,7 @@ tokens for this mode. Run `benchmark` separately with the same settings.
 | --- | --- | --- |
 | `AFD_MAX_MBT` | 8192 | Build only. Maximum tokens per AFD Attention DP, up to 131072. Use at least 8192 for smoke and accuracy |
 | `AFD_DG_FFN_PROFILE` | 0 | Set to `1` for device pipeline counters on each F rank. Recalibrate after switching. See [sampling and interpretation](../csrc/npu/deep_gemm/SWEEP.md#ffn-流水打点). |
+| `AFD_DG_SYNC_TIMING` | 0 | Set to `1` only for VA035 `native-*` runs with the separately built local streaming kernel. See [EP8 timing](../recipe/npu/va035/README.md#同步-megamoe-打点). |
 | `AFD_DG_COMBINE_TRANSPORT` | urma | The Nova four-op experiment requires URMA. F writes each result to its A shard. AICPU gates CCU reads into the source slot. |
 | `AFD_DG_SOURCE_ORDER` | interleaved | FFN input reads within each expert. `contiguous` follows the merged source list. `interleaved` uses the Native DG coprime stride across nonempty attention ranks. Set the same value on all ranks before startup. |
 | `AFD_DG_MERGE_LIMIT` | 8 | Runtime limit on ready same-layer tickets per FFN launch. Any integer from 1 through 8, with 1 for individual claims |

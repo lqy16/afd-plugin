@@ -24,6 +24,7 @@ if [[ ${2:-} != inside ]]; then
         -e INPUT_LEN="${INPUT_LEN:-4096}" -e DP_INPUT_LENS="${DP_INPUT_LENS:-}" \
         -e AFD_DG_MERGE_LIMIT="${AFD_DG_MERGE_LIMIT:-8}" \
         -e AFD_DG_FFN_PROFILE="${AFD_DG_FFN_PROFILE:-0}" \
+        -e AFD_DG_SYNC_TIMING="${AFD_DG_SYNC_TIMING:-0}" \
         -e AFD_DG_SOURCE_ORDER="${AFD_DG_SOURCE_ORDER:-interleaved}" \
         -e AFD_DG_COMBINE_TRANSPORT="${AFD_DG_COMBINE_TRANSPORT:-urma}" \
         -e DP_BATCH_SIZES="${DP_BATCH_SIZES:-}" \
@@ -52,6 +53,14 @@ echo "RUN_DIR=$AFD_RUN"
 exec > >(tee "$AFD_RUN/run.log") 2>&1
 export PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
 export AFD_VA035_OFFLINE=1
+export AFD_DG_SYNC_TIMING="${AFD_DG_SYNC_TIMING:-0}"
+if [[ $AFD_DG_SYNC_TIMING == 1 && $mode == native-* ]]; then
+    # Use the local synchronous extension, independent of va035-four-current.
+    export PYTHONPATH="$root/csrc/npu/deep_gemm:$PYTHONPATH"
+elif [[ $AFD_DG_SYNC_TIMING != 0 ]]; then
+    echo "AFD_DG_SYNC_TIMING=1 requires a native-* mode" >&2
+    exit 2
+fi
 if [[ $mode != native-* ]]; then
     dg="$root/csrc/npu/deep_gemm"
     active="$dg/build/va035-four-current"

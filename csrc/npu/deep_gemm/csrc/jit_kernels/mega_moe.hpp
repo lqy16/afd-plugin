@@ -20,11 +20,12 @@ struct MegaMoEArgs {
     void* rms_weight;
     float rms_eps;
     std::optional<bool> low_latency;
+    int64_t* sync_trace;
 };
 
 // ### PATCH START: share kernel specialization with offline JIT
 static std::string mega_moe_source(const mega_moe::layout::Workspace& workspace, uint32_t num_tokens,
-                                   std::optional<bool> low_latency, bool fp32, bool fused_rms) {
+                                   std::optional<bool> low_latency, bool fp32, bool fused_rms, bool timing) {
     const auto& config = workspace.config;
     const auto num_local_experts = config.num_experts / config.num_ranks;
     bool is_low_latency = false;
@@ -40,7 +41,13 @@ static std::string mega_moe_source(const mega_moe::layout::Workspace& workspace,
         is_low_latency = num_local_experts <= mega_moe::layout::kNumCompletionMBlocks and
                          num_expected_m_blocks <= mega_moe::layout::kNumCompletionMBlocks;
     }
-    return fmt::format(R"(
+    // A preload can make progress without emitting a token in low latency
+    // mode. Only attribute terminal polls on the streaming specialization.
+    if (timing) {
+        DJ_HOST_ASSERT(!is_low_latency and config.num_ranks <= kNumAIVs,
+                       "Sync timing expects streaming mode and at most one sentinel per AIV");
+    }
+    return fmt::format(R"({}
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
@@ -48,6 +55,7 @@ static void __instantiate() {{
 }}
 
 )",
+        timing ? "#define AFD_DG_SYNC_TIMING 1" : "",
         config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
@@ -57,7 +65,8 @@ static void __instantiate() {{
 
 static void launch_mega_moe(const MegaMoEArgs& args) {
     const auto code = mega_moe_source(args.workspace, args.num_tokens, args.low_latency,
-                                      args.y.scalar_type() == torch::kFloat32, args.rms_weight != nullptr);
+                                      args.y.scalar_type() == torch::kFloat32, args.rms_weight != nullptr,
+                                      args.sync_trace != nullptr);
 // ### PATCH END: share kernel specialization with offline JIT
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_moe", code);
@@ -66,6 +75,12 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     const auto kernel = jit->compile("mega_moe", code);
 
     const auto stream = get_current_npu_stream();
+    if (args.sync_trace) {
+        jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
+                    args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
+                    args.sym_buffer, args.rms_weight, args.rms_eps, args.sync_trace);
+        return;
+    }
     jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
                 args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
                 args.sym_buffer, args.rms_weight, args.rms_eps);

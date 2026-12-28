@@ -93,6 +93,8 @@ contract. File-level entries deliberately resolve mixed directories.
 | [Execution platforms](execution_platforms.md) | `afd_plugin/compat/profiler.py`, `afd_plugin/compat/npu/forward_context.py`, `afd_plugin/compat/npu/ops.py`, `afd_plugin/compat/npu/profiler.py`, `afd_plugin/v1/worker/cuda_graph.py`, `afd_plugin/v1/worker/dbo.py`, `afd_plugin/v1/worker/npu/mla_graph.py`, `afd_plugin/v1/worker/npu/ubatch_runner.py`, `csrc/**`, `setup.py`, `MANIFEST.in` |
 | [Compatibility and patches](compatibility_and_patches.md) | `afd_plugin/compat/__init__.py`, `afd_plugin/compat/vllm.py`, `afd_plugin/compat/npu/__init__.py`, `afd_plugin/compat/npu/feature_validation.py`, `afd_plugin/compat/npu/routing_ids.py`, `afd_plugin/compat/npu/runtime.py`, `afd_plugin/compat/npu/runtime_config.py`, `afd_plugin/compat/patches/**/*.py` |
 
+The `csrc/**` entry for [execution platforms](execution_platforms.md#va035-native-timing)
+includes the synchronous DeepGEMM timing header and JIT bindings.
 The routing inventory covers runtime and package code under `afd_plugin/**`,
 native sources under `csrc/**`, and packaging files that affect shipped
 artifacts. Tests, development tools, recipes, generated files, user guides,
