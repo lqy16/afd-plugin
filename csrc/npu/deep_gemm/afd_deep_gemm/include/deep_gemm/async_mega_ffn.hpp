@@ -432,6 +432,11 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
             asc_store_dev(profile + 5, linear1_wait);
             asc_store_dev(profile + 6, ring_wait);
             asc_store_dev(profile + 7, joined - issued);
+            if constexpr (kWindowTrace) {
+                asc_store_dev(profile + 38, start);
+                asc_store_dev(profile + 39, issued);
+                asc_store_dev(profile + 40, joined);
+            }
         }
     }
     for (uint32_t stage_idx = 0; stage_idx < layout::kNumProgressStages; ++ stage_idx)
@@ -966,6 +971,11 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
             asc_store_dev(profile + 21, output_missing);
             asc_store_dev(profile + 22, cq_missing);
             asc_store_dev(profile + 23, loops);
+            if constexpr (kWindowTrace) {
+                asc_store_dev(profile + 48, loop_start);
+                asc_store_dev(profile + 49, loop_end);
+                asc_store_dev(profile + 50, drained);
+            }
         }
     }
 }
@@ -980,6 +990,8 @@ __global__ __mix__(1, 2) void async_mega_ffn_impl(layout::SymBuffer sym, __gm__ 
     const auto core = static_cast<uint32_t>(block_idx);
     const auto base = local_base(sym);
     const auto ctl = control(base);
+    if constexpr (kWindowTrace)
+        profile = reinterpret_cast<__gm__ uint64_t*>(base + kTimingBase) + (step - 1) * dg_return::f_words;
     const uint32_t owner = sym.rank_idx - kAttention;
     if ASCEND_IS_AIC {
         if (core == 0)
@@ -1032,6 +1044,8 @@ __global__ __mix__(1, 2) void async_mega_ffn_impl(layout::SymBuffer sym, __gm__ 
                 asc_store_dev(&control(source)->mail.done[src % kSlots][owner].value, member_tag);
             }
             asc_sync_data_barrier(DSB_DDR);
+            if constexpr (kWindowTrace)
+                asc_store_dev(profile + 51, tick_ns());
         }
     }
     asc_sync_block_arrive(PIPE_MTE3, kCleanupReadyID);

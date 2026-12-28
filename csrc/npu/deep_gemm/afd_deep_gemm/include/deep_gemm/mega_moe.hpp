@@ -334,7 +334,7 @@ template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, typename rmsn
 __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                                uint32_t num_tokens, uint32_t rank_idx, uint32_t aiv_idx,
                                                CombineReduceState<kWorkspace>& reduce, __gm__ rmsnorm_type* rms_weight,
-                                               float rms_eps, const epilogue_fn_t& poll_epilogue = {}) {
+                                               float rms_eps DG_SYNC_PARAM, const epilogue_fn_t& poll_epilogue = {}) {
     constexpr auto& kConfig = kWorkspace.config;
     if constexpr (not kLowLatency or kRMSNorm) {
         notify<PIPE_MTE3, PIPE_S>(kCommDone);
@@ -359,10 +359,30 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
         kConfig.num_topk + (kConfig.num_shared_experts > 0) >= 32 or ub_reduce_inputs.shape_n < kConfig.hidden ?
         0 : final_reduce_stages<kWorkspace, rmsnorm_type>();
     struct { uint32_t tok = ~0u, valid = 0, pending = 0, meta[kConfig.num_topk]{}; } slots[kPreloadStages ? kPreloadStages : 1]{};
+#ifdef AFD_DG_SYNC_TIMING
+    // ### PATCH START: terminal reduction only. Do not time unsuccessful
+    // early probes inside either weight conversion or the pull/push loop.
+    static_assert(not kLowLatency and kPreloadStages == 0);
+    timing::TailWait stalled;
+    const uint64_t remaining = reduce.num_remaining_tokens;
+    const uint64_t tail = timing::now();
+#endif
     comm::wait_until([&]() __aicore__ {
         const uint32_t prev_rem = reduce.num_remaining_tokens;
+#ifdef AFD_DG_SYNC_TIMING
+        const uint32_t prev_channel = reduce.channel_idx;
+        const uint64_t before = stalled.since ? timing::now() : 0;
+#endif
         const bool reduce_done = advance_combine_reduce<kWorkspace, kRMSNorm, true, kPreloadStages>(
             buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, rms_weight, ~0u, slots);
+#ifdef AFD_DG_SYNC_TIMING
+        // In streaming mode the epilogue has already retired. Crossing an
+        // input boundary without finishing a token is also useful progress.
+        stalled.observe(before, reduce_done or prev_rem != reduce.num_remaining_tokens or
+                        prev_channel != reduce.channel_idx,
+                        kConfig.num_shared_experts > 0 and not reduce.shared_output_ready,
+                        reduce.blocking_rank_idx);
+#endif
         if (poll_epilogue() and reduce_done)
             return true;
         if constexpr (kLowLatency) {
@@ -383,17 +403,45 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
     });
 
     // Empty ranks also wait for peer writes before the next invocation reuses scratch
+#ifdef AFD_DG_SYNC_TIMING
+    const uint64_t reduced = timing::now();
+    uint64_t sentinel_begin = 0, sentinel_end = 0;
+    static_assert(kConfig.num_ranks <= kNumAIVs);
+#endif
     for (uint32_t peer_idx = aiv_idx; peer_idx < kConfig.num_ranks; peer_idx += kNumAIVs) {
         const auto ready_prefix_ptr = kWorkspace.combine_ready_prefix.get_ptr(buffer, peer_idx);
         comm::wait_until([&]() __aicore__ {
             if (asc_load_dev(ready_prefix_ptr) == ~uint64_t{0})
                 return true;
+#ifdef AFD_DG_SYNC_TIMING
+            if (sentinel_begin == 0)
+                sentinel_begin = timing::now();
+#endif
             comm::backoff();
             return false;
         }, [&]() __aicore__ {
             comm::print_peer_timeout(rank_idx, aiv_idx, peer_idx, asc_load_dev(ready_prefix_ptr), true);
         });
+#ifdef AFD_DG_SYNC_TIMING
+        if (sentinel_begin)
+            sentinel_end = timing::now();
+#endif
     }
+#ifdef AFD_DG_SYNC_TIMING
+    DG_SYNC_STAMP(Retired);
+    DG_SYNC_WRITE(Tail, tail);
+    DG_SYNC_WRITE(Reduced, reduced);
+    DG_SYNC_WRITE(Remaining, remaining);
+    DG_SYNC_WRITE(WaitShared, stalled.shared);
+    DG_SYNC_WRITE(WaitRoute, stalled.route);
+    DG_SYNC_WRITE(LongestBegin, stalled.longest_begin);
+    DG_SYNC_WRITE(LongestEnd, stalled.longest_end);
+    DG_SYNC_WRITE(SentinelBegin, sentinel_begin);
+    DG_SYNC_WRITE(SentinelEnd, sentinel_end);
+    DG_SYNC_WRITE(LongestPeer, stalled.longest_peer);
+    DG_SYNC_WRITE(SentinelPeer, sentinel_begin ? aiv_idx : ~0u);
+    // ### PATCH END: terminal reduction timing
+#endif
 }
 
 // AIV0: FP4 weights -> FP8 NZ -> L1B
@@ -484,7 +532,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
 // AIC: shared and routed GEMMs
 template <const auto& kWorkspace, bool kLowLatency>
 __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx,
-                                         const layout::Weights& weights, uint32_t core_idx) {
+                                         const layout::Weights& weights, uint32_t core_idx DG_SYNC_PARAM) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
     constexpr l1_ptr<float8_e4m3_t, Major::K> l1a(BLOCK_M, BLOCK_K, 0);
@@ -520,6 +568,10 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     uint32_t num_routed_m_blocks = 0;  // Routed pool only; shared blocks are separate
     bool metadata_ready = false;
     const auto routed_m_block_count_ptr = kWorkspace.routed_m_block_count.get_ptr(buffer);
+#ifdef AFD_DG_SYNC_TIMING
+    uint64_t wait_input = 0, wait_linear1 = 0, wait_reuse = 0;
+    uint64_t join_begin = 0, join_end = 0;
+#endif
 
     while (true) {
         sched::BlockPhase block_phase;
@@ -529,7 +581,13 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
             break;
         if (block_phase == sched::BlockPhase::kNone) {
             // Consume metadata before routed L1B reuses the same intra-block event
+#ifdef AFD_DG_SYNC_TIMING
+            join_begin = timing::now();
+#endif
             wait_intra_block<PIPE_S, 0>(kMetadataFull);
+#ifdef AFD_DG_SYNC_TIMING
+            join_end = timing::now();
+#endif
             num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
             metadata_ready = true;
             continue;
@@ -606,11 +664,18 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 }
 
                 // Prefetch independent weights before waiting for activations
-                if (k_idx == 0 and (not is_shared or not is_linear1))
+                if (k_idx == 0 and (not is_shared or not is_linear1)) {
+#ifdef AFD_DG_SYNC_TIMING
+                    const auto before = timing::now();
+#endif
                     comm::wait_for_block<kWorkspace>(buffer, rank_idx,
                                                      is_linear1 ? layout::kDispatched : layout::kLinear1Ready,
                                                      (is_shared ? 0 : num_shared_m_blocks) + pool_block_idx,
                                                      is_linear1 ? kNumAICores : num_linear1_n_blocks);
+#ifdef AFD_DG_SYNC_TIMING
+                    (is_linear1 ? wait_input : wait_linear1) += timing::now() - before;
+#endif
+                }
 
                 // Load activations and scales
                 if (not is_shared)
@@ -673,8 +738,14 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 
                         if (n_idx == 0 and block_phase == sched::BlockPhase::kLinear2 and pool_block_idx >= kConfig.get_num_ring_blocks()) {
                             const uint32_t block_end = ceil_div(pool_block_idx - kConfig.get_num_ring_blocks() + 1, kNumCompletionMBlocks) * kNumCompletionMBlocks;
+#ifdef AFD_DG_SYNC_TIMING
+                            const auto before = timing::now();
+#endif
                             comm::wait_for_block<kWorkspace>(buffer, rank_idx, layout::kCombineSent,
                                                              num_shared_m_blocks + block_end - 1, kNumAICores);
+#ifdef AFD_DG_SYNC_TIMING
+                            wait_reuse += timing::now() - before;
+#endif
                         }
                         // One epilogue credit covers BLOCK_N columns
                         const uint32_t fix_step_m = is_linear1 ? STORE_BLOCK_M : valid_m;
@@ -719,12 +790,18 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 
         asc_store_dev(num_issued_gemms_ptr, ++ num_issued_gemms);
     }
+#ifdef AFD_DG_SYNC_TIMING
+    const auto issued = timing::now();
+#endif
     if constexpr (kHasSharedExperts)
         asc_sync_data_barrier(DSB_DDR);
     asc_sync_block_wait(PIPE_S, kCleanupReadyID);
     // Each AIC has observed both local readers; join before clearing shared controls.
     asc_sync_inter_arrive(PIPE_MTE2, kPayloadRetiredID);
     asc_sync_inter_wait(PIPE_S, kPayloadRetiredID);
+#ifdef AFD_DG_SYNC_TIMING
+    const auto readers_done = timing::now();
+#endif
     for (uint32_t stage_idx = 0; stage_idx < layout::kNumProgressStages; ++ stage_idx)
         for (uint32_t counter_idx = core_idx; counter_idx < (num_shared_m_blocks + num_routed_m_blocks) * layout::kNumProgressShards; counter_idx += kNumAICores)
             asc_store_dev(kWorkspace.progress.blocks.get_ptr(buffer, stage_idx * kWorkspace.num_max_progress_blocks * layout::kNumProgressShards + counter_idx), uint32_t{0});
@@ -742,6 +819,22 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
         asc_store_dev(&retired->epoch, epoch);
     }
     asc_sync_data_barrier(DSB_DDR);
+#ifdef AFD_DG_SYNC_TIMING
+    DG_SYNC_STAMP(End);
+    DG_SYNC_WRITE(JoinBegin, join_begin);
+    DG_SYNC_WRITE(JoinEnd, join_end);
+    DG_SYNC_WRITE(WaitInput, wait_input);
+    DG_SYNC_WRITE(WaitLinear1, wait_linear1);
+    DG_SYNC_WRITE(WaitReuse, wait_reuse);
+    DG_SYNC_WRITE(Issued, issued);
+    DG_SYNC_WRITE(ReadersDone, readers_done);
+    DG_SYNC_WRITE(Rows, num_tokens);
+    DG_SYNC_WRITE(Rank, rank_idx);
+    DG_SYNC_WRITE(TopK, kConfig.num_topk);
+    DG_SYNC_WRITE(Experts, kConfig.num_experts);
+    DG_SYNC_WRITE(Shared, kConfig.num_shared_experts);
+    DG_SYNC_WRITE(Format, timing::kFormat);
+#endif
 }
 
 // AIV1: epilogue, dispatch, and combine
@@ -749,7 +842,7 @@ template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, typename rmsn
 __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                           uint32_t num_tokens, uint32_t rank_idx,
                                           CombineReduceState<kWorkspace>& reduce,
-                                          float activation_clamp, uint32_t core_idx, const layout::SymBuffer& sym_buffer, __gm__ rmsnorm_type* rms_weight, float rms_eps) {
+                                          float activation_clamp, uint32_t core_idx, const layout::SymBuffer& sym_buffer, __gm__ rmsnorm_type* rms_weight, float rms_eps DG_SYNC_PARAM) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
     constexpr uint32_t num_first_wave_blocks = ceil_div(kNumAICores, kConfig.get_num_linear1_n_blocks());
@@ -1197,7 +1290,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                                                  (rank_idx + step_idx) % kConfig.num_ranks, ub_offsets.ptr()),
                           ub_ready_sentinel.template ptr<uint32_t>(), 1, 8, kDataBlockBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
     }
-    combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, reduce, rms_weight, rms_eps, [&]() __aicore__ {
+    combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, reduce, rms_weight, rms_eps DG_SYNC_PASS, [&]() __aicore__ {
         if (epi.phase != sched::BlockPhase::kDone)
             advance_epilogue(true);
         return epi.phase == sched::BlockPhase::kDone;
@@ -1211,7 +1304,11 @@ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
 __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp,
                                             layout::SymBuffer sym_buffer,
-                                            __gm__ rmsnorm_type* rms_weight, float rms_eps) {
+                                            __gm__ rmsnorm_type* rms_weight, float rms_eps
+#ifdef AFD_DG_SYNC_TIMING
+                                            , __gm__ uint64_t* trace_frame
+#endif
+                                            ) {
     static constexpr layout::Workspace kWorkspace{
         {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden}, kNumMaxProgressBlocks};
     constexpr auto& kConfig = kWorkspace.config;
@@ -1238,13 +1335,21 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
 
     // AIC clears controls while AIV finishes vector computation and output stores.
     if ASCEND_IS_AIC {
-        aic_gemm_pipeline<kWorkspace, kLowLatency>(buffer, num_tokens, rank_idx, weights, core_idx);
+#ifdef AFD_DG_SYNC_TIMING
+        auto trace_row = timing::row(trace_frame, timing::Cube, core_idx);
+        DG_SYNC_STAMP(Begin);
+#endif
+        aic_gemm_pipeline<kWorkspace, kLowLatency>(buffer, num_tokens, rank_idx, weights, core_idx DG_SYNC_PASS);
         return;
     }
 
     // Partition tokens across AIVs
     const uint32_t subblock_idx = static_cast<uint32_t>(asc_get_sub_block_id());
     const uint32_t aiv_idx = 2 * core_idx + subblock_idx;
+#ifdef AFD_DG_SYNC_TIMING
+    auto trace_row = timing::row(trace_frame, subblock_idx ? timing::Comm : timing::Weight, core_idx);
+    DG_SYNC_STAMP(Begin);
+#endif
 
     // Launch metadata before initializing the later reduction state.
     alignas(32) __ubuf__ int64_t ub_offsets[kNumRanks];
@@ -1252,9 +1357,14 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_offsets), reinterpret_cast<__gm__ uint8_t*>(sym_buffer.offsets), 1, sizeof(ub_offsets), sizeof(ub_offsets));
         notify<PIPE_MTE2, PIPE_V>(kOffsetsFull);
         wait<PIPE_MTE2, PIPE_V>(kOffsetsFull);
+        DG_SYNC_STAMP(MetadataLaunch);
         asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency>>(
             dim3(layout::kNumDispatchThreads, 1, 1), buffer, num_tokens, rank_idx,
-            core_idx, ub_offsets, cumulative_local_expert_recv_stats);
+            core_idx, ub_offsets, cumulative_local_expert_recv_stats
+#ifdef AFD_DG_SYNC_TIMING
+            , timing::row(trace_frame, timing::Metadata, core_idx)
+#endif
+            );
     }
 
     // Both AIVs own round-robin tokens and reduce as their producers finish
@@ -1271,6 +1381,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     if (subblock_idx == 0) {
         notify<PIPE_V, PIPE_S>(kMetadataDone);
         wait<PIPE_V, PIPE_S>(kMetadataDone);
+        DG_SYNC_STAMP(MetadataDone);
         const uint32_t num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
 
         // Publish this core's metadata completion to AIV1 via GM and AIC via event
@@ -1283,12 +1394,12 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
                 notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, rmsnorm_type>()>(kReduceEmpty);
             asc_sync_inter_arrive(PIPE_MTE3, kCombinePushRetiredID);
         }
-        combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, aiv_idx, reduce, rms_weight, rms_eps);
+        combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, aiv_idx, reduce, rms_weight, rms_eps DG_SYNC_PASS);
         if constexpr (kLowLatency)
             asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
     } else {
         // AIV1: epilogue, communication, and early reduction
-        aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps);
+        aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps DG_SYNC_PASS);
     }
     // Handoff read retirement without waiting for the final output stores.
     asc_sync_block_arrive(PIPE_MTE2, kCleanupReadyID);
@@ -1296,6 +1407,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     // Drain this AIV's output stores independently of AIC cleanup.
     notify<PIPE_MTE3, PIPE_S>(kCommDone);
     wait<PIPE_MTE3, PIPE_S>(kCommDone);
+    DG_SYNC_STAMP(End);
 }
 
 } // namespace deep_gemm::mega_moe

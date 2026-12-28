@@ -1,6 +1,7 @@
 """Single-node 4A4F UBMEM endpoint and two independent DBO slot lifetimes."""
 
 import os
+from pathlib import Path
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import NamedTuple
@@ -282,6 +283,17 @@ class AsyncMegaBuffer:
             if error or [a >> 32, b >> 32] != [s.generation for s in self.slots]:
                 raise RuntimeError("Incomplete shard returns")
             self.return_stream = None
+        # The finite offline run has drained every queue. Copy once per
+        # rank, outside timing, and never wait on a still-preposted FFN.
+        folder = os.environ.get("AFD_TIMING_DIR")
+        if folder:
+            path = Path(folder)
+            path.mkdir(parents=True, exist_ok=True)
+            words = 128 if self.rank < ATTENTION else 64
+            target = path / f"rank{self.rank}.bin"
+            raw = self.endpoint.timing().view(-1, words)
+            records = max(s.generation for s in self.slots) * SLOTS if self.slots else self.serial
+            raw[:records].cpu().numpy().tofile(target)
         self._barrier("finished")
         if self.rank < ATTENTION:
             self.return_service.close()

@@ -85,3 +85,7 @@ Earlier validation results on other revisions do not cover this path.
 Optional FFN pipeline counters cover the standalone DG sweep, the CP4 ready
 test and the VA035 split recipe with either MTE or URMA Combine. Device
 validation is pending. Use uninstrumented runs for throughput comparisons.
+
+The optional [synchronous timing path](../recipe/npu/va035/README.md#同步-megamoe-打点)
+targets the VA035 native EP8 Flash comparison only. It has no build or device
+qualification yet. The default native path continues to use the image kernel.

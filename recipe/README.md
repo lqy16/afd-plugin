@@ -58,4 +58,5 @@ placement across GPUs and pods. Start a new one from an existing recipe.
 
 See the [VA035 A5 4A4F instructions](npu/va035/README.md) for the
 experimental text-only offline entry point and the corresponding native
-comparison.
+comparison. The optional [native EP8 kernel timing](npu/va035/README.md#同步-megamoe-打点)
+has a separate extension build and offline parser.

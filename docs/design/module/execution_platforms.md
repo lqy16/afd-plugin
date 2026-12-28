@@ -153,6 +153,14 @@ flowchart TB
     CANN --> DEVICE
 ```
 
+## VA035 native timing
+
+The [synchronous trace ABI](../../../csrc/npu/deep_gemm/README.md#同步计时接口)
+uses a separate local allocation. Only the instrumented specialization accepts
+the additional pointer. The [offline worker](../../../recipe/npu/va035/README.md#同步-megamoe-打点)
+owns that allocation, schedules copies on the launch stream and exports them
+after the normal worker drain. The existing peer window layout is unchanged.
+
 ## CUDA mechanisms
 
 ### Worker and device setup

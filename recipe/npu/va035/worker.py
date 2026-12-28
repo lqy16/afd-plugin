@@ -544,6 +544,7 @@ def run(mode, workload: FlashWorkload, abort: threading.Event):
 
     native = mode.startswith("native-")
     accuracy = mode.endswith("accuracy")
+    timed = native and os.environ.get("AFD_DG_SYNC_TIMING") == "1"
     width = TOTAL_CARDS if native else A_RANKS
     check(torch.npu.device_count() == width, "NPU mask mismatch")
     opts = options(native, not accuracy, workload)
@@ -553,6 +554,10 @@ def run(mode, workload: FlashWorkload, abort: threading.Event):
         save(RUN / "requested.json", opts)
     smoke_result = {}
     with ExitStack() as setup:
+        if timed:
+            from sync_capture import SyncCapture, timing_runtime
+
+            setup.enter_context(timing_runtime())
         if mode == "full":
             setup.enter_context(startup_smoke(smoke_result))
         llm = LLM(**opts)
@@ -653,13 +658,16 @@ def run(mode, workload: FlashWorkload, abort: threading.Event):
         report["accuracy"] = accuracy_report
         dist.barrier(group=group)
         mode = "calibrate"
-    requests, sp = exercise(mode, workload, llm, runner, report)
-    if mode in ("calibrate", "benchmark", "native-benchmark", "profile"):
-        warm = 3 if mode == "profile" else 10
+    with ExitStack() as capture:
+        if timed and accuracy:
+            trace = SyncCapture(RUN, RANK, "accuracy", steps=2)
+            capture.enter_context(trace.capture(runner))
+        requests, sp = exercise(mode, workload, llm, runner, report)
+    if mode in ("calibrate", "benchmark", "native-benchmark", "profile", "native-profile"):
+        warm = 3 if mode in ("profile", "native-profile") else 10
         llm.generate(requests * warm, sp, use_tqdm=False)
-        if mode == "profile":
-            report["profile"] = measured(llm, runner, requests * 3, sp, group, workload)
-        else:
+        profiling = mode in ("profile", "native-profile")
+        if not profiling:
             # Use the same number of iterations on every DP, including native
             # ranks that must participate in each other's expert collectives.
             probe_steps = max(1, 10 // max(workload.batches))
@@ -672,16 +680,19 @@ def run(mode, workload: FlashWorkload, abort: threading.Event):
                 workload,
                 schedule=True,
             )
-            if mode.endswith("benchmark"):
-                report["steady"] = measured(
-                    llm,
-                    runner,
-                    requests * int(os.environ["AFD_STEPS"]),
-                    sp,
-                    group,
-                    workload,
+        if profiling or mode.endswith("benchmark"):
+            phase = "profile" if profiling else "steady"
+            steps = 3 if profiling else int(os.environ["AFD_STEPS"])
+            with ExitStack() as capture:
+                if timed:
+                    trace = SyncCapture(RUN, RANK, phase, steps)
+                    capture.enter_context(trace.capture(runner))
+                report[phase] = measured(
+                    llm, runner, requests * steps, sp, group, workload
                 )
     torch.npu.synchronize()
+    if timed:
+        report["sync_timing"] = trace.dump()
     if conn:
         report["memory"] = memory(runner.physical_kv_bytes, runner.cold_peak)
         report["memory"]["resident_peak"] = max(

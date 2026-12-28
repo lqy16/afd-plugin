@@ -40,6 +40,7 @@ BUDGET = RUN.parent / "calibration.json"
 INITIAL = int(os.environ["AFD_INITIAL_GIB"]) * GIB
 MARGIN = int(os.environ["AFD_MARGIN_GIB"]) * GIB
 STEPS = int(os.environ["AFD_STEPS"])
+SYNC_TIMING = os.environ.get("AFD_DG_SYNC_TIMING", "0") == "1"
 TIMEOUT = 3600
 WORKER_START_SECONDS = 300
 HEARTBEAT_TIMEOUT_SECONDS = 60
@@ -67,6 +68,7 @@ def check(ok, message):
 
 
 def preflight(native):
+    check(not SYNC_TIMING or native, "Synchronous timing requires a native worker")
     # Preserve the fixed smoke geometry and original accuracy questions.
     fixed = sys.argv[1] == "smoke" or sys.argv[1].endswith("accuracy")
     env = {} if fixed else os.environ
@@ -249,6 +251,18 @@ def preflight(native):
         ROOT / "afd_va035_offline.sh",
         *(ROOT / "afd_plugin").rglob("*.py"),
     ]
+    if SYNC_TIMING:
+        import afd_deep_gemm as sync_dg
+
+        sync_root = ROOT / "csrc/npu/deep_gemm/afd_deep_gemm"
+        ext = Path(sync_dg._C.__file__).resolve()
+        check(
+            ext.parent == sync_root and sync_dg._C._sync_trace_shape == (4, 32, 16),
+            "Rebuild the local synchronous extension in this checkout",
+        )
+        paths.append(ext)
+        paths.extend(sync_root.rglob("*.py"))
+        paths.extend((sync_root / "include").rglob("*.hpp"))
     if not native:
         paths.append(Path(dg._C.__file__).resolve())
         paths.append(return_lib)
@@ -274,6 +288,8 @@ def preflight(native):
         steps=STEPS,
         hw=[torch.npu.get_device_name(rank) for rank in range(TOTAL_CARDS)],
     )
+    if SYNC_TIMING:
+        signature["dg_build"] = dict(sync_timing=True, shape=sync_dg._C._sync_trace_shape)
     if not native:
         # The fixed workspace and receipt sizes allow reusing the KV budget
         # across claim limits. Workload MBT remains part of the fingerprint.
@@ -347,7 +363,7 @@ def supervise(mode, native):
             env = dict(
                 os.environ, ASCEND_RT_VISIBLE_DEVICES=mask, AFD_UNION_PORT=str(union)
             )
-            if mode == "profile":
+            if mode in ("profile", "native-profile"):
                 folder = RUN / "profile" / role
                 folder.mkdir(parents=True)
                 command = [
@@ -441,7 +457,12 @@ def validate_accuracy(reports, results, native, identity):
     )
     reference = RUN.parent / "native-accuracy.json"
     if native:
-        save(reference, results)
+        if SYNC_TIMING:
+            if reference.exists() and read(reference).get("compare_key") == identity:
+                check(read(reference)["answers"] == answers, "Different untimed token IDs")
+                results["native_match"] = True
+        else:
+            save(reference, results)
     else:
         check(
             all(
@@ -478,6 +499,10 @@ def summary(mode, native, signature):
         compare_key=identity,
         workload=shape,
     )
+    if SYNC_TIMING:
+        from sync_report import summarize
+
+        results["sync_timing"] = summarize(RUN, reports)
     if mode != "smoke":
         workspaces = ("workspace_s0",) if native else ("workspace_s0", "workspace_s1")
         results["first_generate_min_calls"] = {
@@ -580,19 +605,20 @@ def summary(mode, native, signature):
         results.update(throughput(reports, width))
         reference = RUN.parent / "native-benchmark.json"
         if native:
-            save(reference, results)
+            if not SYNC_TIMING:
+                save(reference, results)
         elif reference.exists() and read(reference).get("compare_key") == identity:
             results["native_reference"] = read(reference)["run"]
             results["native_workload"] = read(reference)["workload"]
             results["ratio_to_native"] = (
                 results["input_tps"] / read(reference)["input_tps"]
             )
-    if mode == "profile":
+    if mode in ("profile", "native-profile"):
         found = sorted((RUN / "profile").rglob("op_summary*.csv"))
         check(
             all(
-                len(list((RUN / "profile" / role).rglob("op_summary*.csv"))) >= A_RANKS
-                for role in ("A", "F")
+                len(list((RUN / "profile" / role).rglob("op_summary*.csv"))) >= (TOTAL_CARDS if native else A_RANKS)
+                for role in (("A",) if native else ("A", "F"))
             ),
             "Missing msprof exports",
         )

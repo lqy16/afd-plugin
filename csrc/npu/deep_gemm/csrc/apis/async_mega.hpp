@@ -27,6 +27,9 @@ static void register_apis(py::module_& m) {
             p.timeout_s = timeout;
             return py::bytes(reinterpret_cast<const char*>(&p), sizeof(p));
         })
+        .def("timing", [](Endpoint& ep) {
+            return slice_buffer(ep.handle.buffer, kTimingBase, {dg_return::trace_bytes / 8}, torch::kInt64);
+        })
         .def("return_state", [](Endpoint& ep) {
             DJ_HOST_ASSERT(ep.rank < kAttention);
             dg_return::Mailbox m{};

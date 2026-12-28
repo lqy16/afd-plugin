@@ -66,6 +66,7 @@ def precompile(
     low_latency: bool | None = None,
     fp32: bool = False,
     fused_rms: bool = False,
+    sync_timing: bool = False,
 ) -> Path:
     """Compile the same specialization used at launch without loading it on a device."""
     return Path(
@@ -83,6 +84,7 @@ def precompile(
             low_latency,
             fp32,
             fused_rms,
+            sync_timing,
         )
     )
 

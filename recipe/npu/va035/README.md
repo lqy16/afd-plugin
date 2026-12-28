@@ -286,3 +286,45 @@ per-forward timings, and a receipt audit. Use the final `apc-bench` metrics
 archive. Per-card rates divide by all eight devices. The steady interval
 counts completions in the intersection of the four independent A windows.
 Only the probe evaluates answer quality. The forced workload is for speed.
+ 
+## CLOS timing experiment
+
+The [timing build](../../../csrc/npu/deep_gemm/NOVA_RETURN.md#finite-clos-timing-branch)
+supports a bounded, drained 32K unmerged run. Set `AFD_TIMING_DIR` to a
+different empty directory for each phase. `native-profile` uses msprof
+with eight native workers. By default the native operator has no timing probes.
+
+## 同步 MegaMoE 打点
+
+目标为镜像 9191355f 的 Flash 1017、TP1、DP8 EP8、384+32 个物理专家、Top6 和一个共享专家。仅用于原生 eager 离线实验。当前为未编译、未实机验证的改动。默认关闭，沿用原镜像。开启时在模型构造期间只替换 VA 的同步 MoE 适配器，权重转换、对称区、dry run 和执行使用同一份本地扩展，其他算子沿用镜像。
+
+后续验证时在容器内仓库根目录按需使用下列命令。同步扩展在源码目录单独构建，和四算子构建目录相互独立。打点版首次在 VA 的 dry run 中完成特化。
+
+```bash
+bash csrc/npu/deep_gemm/build.sh
+AFD_DG_SYNC_TIMING=1 bash afd_va035_offline.sh native-accuracy inside
+AFD_DG_SYNC_TIMING=1 INPUT_LEN=32768 NATIVE_MBT=32768 \
+  bash afd_va035_offline.sh native-benchmark inside
+```
+
+精度模式采集长短题，若同目录有匹配的未打点答案则核对 token ID。性能模式只搬出 steady 窗口，排除初始化、预热和 probe。采集不依赖 msprof，另可用 `native-profile` 同时导出最后三步的打点和整轮 msprof。打点运行不覆盖父目录的原生精度或性能基线。比较吞吐请单跑关闭打点的基线。
+
+每个 rank 在同一条流上复用一个 40 层的独立计时页。按实际层号记录，执行一次 forward 后异步搬出有效部分到锁页内存，40 层共 640 KiB。默认 120 步预留 122 页，约 76 MiB 每个进程。使用 worker 原有的结束同步再写盘。每卡保留 `sync_<rank>.bin` 和 `A<rank>.json`，只需复制这 16 个文件即可在办公机通过 `python3 recipe/npu/va035/sync_report.py RUN_DIR` 重解析，使用 Python 3.10 以上标准库。
+
+启动器自动生成 `sync_timing/sync.csv`、`batches.csv` 和 `summary.json`。逐层表记录本卡系统时钟、实收路由、执行行数、提前规约完的 token 数和以微秒为单位的各段耗时。批次表保留 dummy 及实际下发量，性能和 profile 模式还包含原有 forward 事件耗时。汇总按层号 0–19、20–39 和全部层分别输出每卡每个有效 EP 轮次的平均毫秒数及每条路由的卡时。八卡均空的轮次只展示。部分 DP 空闲时，其专家仍可服务其他卡，整轮均计入。
+
+### 时间口径
+
+按照本卡 32 个 Cube 和 64 个 Vector 核的最早入口和最晚结束点计算 `total_us`。这是核内时间范围，省略启动和退出等开销。以下五段合计等于它。共享专家可以早于元数据完成，部分规约也可提前进行，重叠部分按时间边界归属。
+
+| CSV 列 | 归属 |
+| --- | --- |
+| `dispatch_send_us` | 入口到最后一个 AIV0 完成元数据，扣除下面的计数等待。含发送、前缀和、反向映射及同段并行工作 |
+| `wait_count_us` | 只取实际读到未就绪计数的轮询段，每核保留最长一段。将其并集与全部 Cube 同时等待元数据的窗口相交 |
+| `megaffn_us` | 从元数据完成到全部 Cube 发完计算任务且全部 AIV 进入末端规约。包含拉取、计算、推送、提前规约和内部停顿 |
+| `wait_output_us` | 进入末端后，所有尚未结束的 AIV 同时处在路由等待或最终完成标记等待的时间。每核保留最长一段路由等待及完整的标记等待 |
+| `combine_recv_us` | 剩余的末端规约、排空、清理等开销 |
+
+`exposed_wait_us` 是上述两段暴露等待的估计之和。`execution_us` 为总耗时扣除该估计值。主对比优先看 `total_us` 和 `execution_us`。该拆分不能精确推导取消等待后的加速比。元数据阶段按 AIV0 的发起、完成点线性映射本核 VF 的相对位置，包含排队误差。分散的短等待可能被漏计。保留的最长路由阻塞段只记录最后一次观察到的对端。等待某个本地共享专家、输入、第一层或输出环的时间仅作诊断，不能再次从主表中扣除。
+
+`vf_*` 列按原版超时常量 1.65 GHz 估算本核持续时间。卡级时间按 A5 系统计数器 1 GHz 换算。原始两类时间戳不直接相减，也不跨卡相减。[设备记录布局](../../../csrc/npu/deep_gemm/README.md#同步计时接口)包含各平面的定义。

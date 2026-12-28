@@ -171,7 +171,9 @@ extern "C" int DgPost(Service* serv, uint32_t s, uint64_t tag, aclrtStream strea
     const auto& p=serv->p;
     const uint32_t n=tag&p.mask;
     if (n>p.capacity || !(tag>>32)) return -2;
-    Command gate{p.base,tag,s,0,poll_us,timeout_s};
+    if ((tag >> 32) > a_generations || p.region_bytes < trace_bytes) return -7;
+    const auto offset = (((tag >> 32) - 1) * slots + s) * a_words + gate_word;
+    Command gate{p.base,tag,s,0,poll_us,timeout_s,p.base+p.region_bytes-trace_bytes+8*offset};
     CHECK(DgLaunchShardReturn(&gate,sizeof(gate),stream));
     const uint64_t band=uint64_t(p.capacity/4)*p.row_bytes;
     auto& h=serv->links[s];

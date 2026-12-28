@@ -2,6 +2,7 @@
 
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/layout/mega_moe.hpp>
+#include <deep_gemm/sync_timing.hpp>
 
 #include <c_api/asc_simd.h>
 #include <simt_api/device_functions.h>
@@ -96,13 +97,21 @@ __aicore__ inline void wait_for_block(__gm__ uint8_t* buffer, uint32_t rank_idx,
 template <const auto& kWorkspace, bool kLowLatency>
 __simt_vf__ __aicore__ __launch_bounds__(layout::kNumDispatchThreads)
 void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx, uint32_t core_idx,
-                     __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats) {
+                     __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats DG_SYNC_PARAM) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr uint32_t kNumExpertsPerRank = kConfig.num_experts / kConfig.num_ranks;
     constexpr uint32_t kNumCountsPerSector = kL2SectorBytes / sizeof(uint32_t);
     // Cover destination ranks and one expert per sending thread group, within the core budget.
     const uint32_t num_metadata_cores = min(max(kConfig.num_ranks, simt::ceil_div(kConfig.num_experts, kNumCountsPerSector)), kNumAICores);
     const uint32_t thread_idx = threadIdx.x;
+#ifdef AFD_DG_SYNC_TIMING
+    // Lane zero owns the incoming prefix for each assigned local expert.
+    // Keep VF counters in their own clock domain until offline analysis.
+    const uint64_t vf_begin = clock64();
+    uint64_t poll_ticks = 0, routes = 0;
+    uint64_t longest_begin = 0, longest_end = 0;
+    uint32_t count_expert = ~0u;
+#endif
 
     if (core_idx < num_metadata_cores) {
         uint64_t next_epoch = 0;
@@ -200,6 +209,9 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
     }
 
     // Retire outgoing counts while the first warp builds incoming prefixes.
+#ifdef AFD_DG_SYNC_TIMING
+    const uint64_t sent = clock64();
+#endif
     uint32_t num_contributed_m_blocks = 0;
     for (uint32_t local_expert_idx = core_idx; thread_idx < kNumThreadsPerWarp and local_expert_idx < kNumExpertsPerRank; local_expert_idx += kNumAICores) {
         const auto src_m_end_ptr = kWorkspace.expert_src_m_end.get_ptr(buffer, local_expert_idx * kConfig.src_m_end_gm_stride);
@@ -207,15 +219,38 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         for (uint32_t src_rank_begin = 0; src_rank_begin < kConfig.num_ranks; src_rank_begin += kNumThreadsPerWarp) {
             const uint32_t src_rank_idx = src_rank_begin + thread_idx;
             uint32_t prefix = 0;
+#ifdef AFD_DG_SYNC_TIMING
+            const uint64_t before_count = clock64();
+            uint32_t missed = 0;
+#endif
             if (src_rank_idx < kConfig.num_ranks) {
                 const auto recv_count_ptr = reinterpret_cast<__gm__ volatile uint32_t*>(
                     kWorkspace.expert_recv_count.get_ptr(buffer, kConfig.get_expert_recv_idx(src_rank_idx, local_expert_idx)));
+#ifdef AFD_DG_SYNC_TIMING
+                // Set a register on a miss, retaining one volatile load per poll.
+                DG_SIMT_WAIT_UNTIL((prefix = *recv_count_ptr) != 0 or (missed = 1u, false),
+                    __asc_simt_vf::printf("MegaMoE source count timeout: core=%u expert=%u source=%u\n", core_idx, local_expert_idx, src_rank_idx));
+#else
                 DG_SIMT_WAIT_UNTIL((prefix = *recv_count_ptr) != 0,
                     __asc_simt_vf::printf("MegaMoE source count timeout: core=%u expert=%u source=%u\n", core_idx, local_expert_idx, src_rank_idx));
+#endif
                 *recv_count_ptr = 0;
                 prefix &= layout::kCountValueMask;
                 *kWorkspace.expert_recv_stats.get_ptr(buffer, src_rank_idx * kNumExpertsPerRank + local_expert_idx) = prefix;
             }
+#ifdef AFD_DG_SYNC_TIMING
+            // Only intervals with an observed miss. Includes clear and stats
+            // publication, and is bounded by first-warp reconvergence.
+            const uint64_t after_count = clock64();
+            if (asc_reduce_add(missed) != 0) {
+                poll_ticks += after_count - before_count;
+                if (after_count - before_count > longest_end - longest_begin) {
+                    longest_begin = before_count;
+                    longest_end = after_count;
+                    count_expert = local_expert_idx;
+                }
+            }
+#endif
             num_src_ranks += asc_reduce_add(static_cast<uint32_t>(prefix != 0));
             #pragma unroll
             for (uint32_t lane_offset = 1; lane_offset < kNumThreadsPerWarp; lane_offset *= 2) {
@@ -233,6 +268,9 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             if (cumulative_local_expert_recv_stats != nullptr)
                 asc_atomic_add(cumulative_local_expert_recv_stats + local_expert_idx, static_cast<int32_t>(carry));
             num_contributed_m_blocks += kConfig.template get_routed_m_blocks<kLowLatency>(carry);
+#ifdef AFD_DG_SYNC_TIMING
+            routes += carry;
+#endif
         }
     }
     if (thread_idx < kNumThreadsPerWarp and core_idx < kNumExpertsPerRank) {
@@ -242,11 +280,20 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             asc_atomic_add(kWorkspace.routed_m_block_count.get_ptr(buffer), layout::kCountArrivalBit + num_contributed_m_blocks);
         }
     }
+#ifdef AFD_DG_SYNC_TIMING
+    uint64_t prefix_done = 0, count_done = 0;
+#endif
     if (thread_idx == 0) {
         const auto routed_m_block_count_ptr = reinterpret_cast<__gm__ volatile uint32_t*>(kWorkspace.routed_m_block_count.get_ptr(buffer));
         uint32_t packed_count;
+#ifdef AFD_DG_SYNC_TIMING
+        prefix_done = clock64();
+#endif
         DG_SIMT_WAIT_UNTIL(((packed_count = *routed_m_block_count_ptr) & ~layout::kCountValueMask) == min(kNumExpertsPerRank, kNumAICores) * layout::kCountArrivalBit,
             __asc_simt_vf::printf("MegaMoE metadata count timeout: rank=%u core=%u packed_count=0x%x\n", rank_idx, core_idx, packed_count));
+#ifdef AFD_DG_SYNC_TIMING
+        count_done = clock64();
+#endif
     }
 
     // Large-batch early reduction needs each route's producer block; low-latency mode waits on the final prefix.
@@ -287,6 +334,22 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         asc_threadfence();
         asc_syncthreads();
     }
+#ifdef AFD_DG_SYNC_TIMING
+    if (thread_idx == 0) {
+        const uint64_t vf_end = clock64();
+        asc_stcg(trace_row + timing::VFBegin, vf_begin);
+        asc_stcg(trace_row + timing::Sent, sent);
+        asc_stcg(trace_row + timing::PollTicks, poll_ticks);
+        asc_stcg(trace_row + timing::PrefixDone, prefix_done);
+        asc_stcg(trace_row + timing::CountDone, count_done);
+        asc_stcg(trace_row + timing::VFEnd, vf_end);
+        asc_stcg(trace_row + timing::Routes, routes);
+        asc_stcg(trace_row + timing::SendCores, static_cast<uint64_t>(num_metadata_cores));
+        asc_stcg(trace_row + timing::CountBegin, longest_begin);
+        asc_stcg(trace_row + timing::CountEnd, longest_end);
+        asc_stcg(trace_row + timing::CountExpert, static_cast<uint64_t>(count_expert));
+    }
+#endif
 }
 
 #undef DG_SIMT_WAIT_UNTIL

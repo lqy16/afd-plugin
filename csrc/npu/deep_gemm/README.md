@@ -1,6 +1,6 @@
 # A5 同步 MegaMoE 基线
 
-本目录提供独立的 `afd_deep_gemm` 模块，供同步基线与拆分异步算子对照。它使用本目录下的 C++ 扩展、设备头文件和 Ascend JIT。[VA035 端到端实验](../../../recipe/npu/va035/README.md) 使用此模块的异步四算子，镜像中的 `deep_gemm` 继续提供 mHC 与 Gate。
+本目录提供独立的 `afd_deep_gemm` 模块，供同步基线与拆分异步算子对照。它使用本目录下的 C++ 扩展、设备头文件和 Ascend JIT。[VA035 端到端实验](../../../recipe/npu/va035/README.md) 使用此模块的异步四算子，也可以为同步 EP8 单独开启[核内计时](../../../recipe/npu/va035/README.md#同步-megamoe-打点)。镜像中的 `deep_gemm` 继续提供 mHC 与 Gate。
 
 异步四算子的编译方式与验证边界见 [ASYNC.md](ASYNC.md)。同步版提前归约的对照实验见 [REDUCTION_ABC.md](REDUCTION_ABC.md)。
 
@@ -41,7 +41,7 @@ VA035 构建通过 `AFD_MAX_MBT` 确定单槽行数，按 8 个来源固定 CP1 
 - AFD 基线为 `feat/va035-dsv41-a5` 的 `6e5ddcd7d62b8bd5c864d9c73042d775cf9aa1eb`。
 - DeepGEMM-Ascend 为 `fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7`，与目标镜像中的 0.1.6+gfd5d22d 对应。保留 [MIT 许可](LICENSE)。
 - DeepJIT 为其子模块 `18fe520b0473fc45d32d2f0e86923da707de19ab`，保留 [MIT 许可](third-party/deep-jit/LICENSE)。只引入 Ascend 后端、编译、缓存、装载与执行所需的头文件。
-- 以 `csrc/apis/mega_moe.hpp`、DeepJIT 的 `python_api.hpp` 和动态生成代码引用的 `deep_gemm/mega_moe.hpp` 为依赖入口。保留 HCCL 对称缓冲区与 URMA 通道。设备侧 11 个头文件和 Python 的 `mega/inference.py` 均与上游逐字节一致。独立 GEMM、Gate、mHC、注意力、CUDA 和上游测试框架不在范围内。
+- 以 `csrc/apis/mega_moe.hpp`、DeepJIT 的 `python_api.hpp` 和动态生成代码引用的 `deep_gemm/mega_moe.hpp` 为依赖入口。保留 HCCL 对称缓冲区与 URMA 通道。初始迁入的同步内核来自 fd5d22d，本分支在设备头文件和 Python 调用链中增加可选计时。独立 GEMM、Gate、mHC、注意力、CUDA 和上游测试框架不在范围内。
 - 主机侧改动包括独立模块名、局部 pybind 类型、GCC 12 下使用 Torch 自带的 fmt、可选的 libdwfl 符号解析、显式引用布局的整除函数和无设备预编译入口。内核生成与运行时调用共用 `mega_moe_source`。独立版本签名参与 JIT 缓存键。
 
 ## 编译与调用
@@ -63,6 +63,12 @@ python3 -c 'import afd_deep_gemm as dg; print(dg.__version__, dg._C.__file__)'
 ```
 
 使用 `dg.SymmBuffer`、`dg.transform_weights_for_mega_moe`、`dg.fp8_fp4_mega_moe`。输入格式、共享专家、累计计数、可选 RMSNorm、低延迟选择和缓冲区复用的约束见 [inference.py](afd_deep_gemm/mega/inference.py)。保留 `set_dry_run` 和 `get_jit`。独立的 `dg.precompile(..., arch=3510)` 只编译并返回缓存目录，无需 HCCL 进程组。正常执行按当前设备探测架构。
+
+### 同步计时接口
+
+打点版使用 `dg.precompile(..., arch=3510, sync_timing=True)`。普通构建脚本只预编译原有规格。实际运行时由 `dg.fp8_fp4_mega_moe(..., sync_trace=frame)` 选择独立的 JIT 特化，原调用省略该参数即可。仅支持 streaming 模式、至多 64 个 rank，保留原有自动选型。传入独立分配的连续 `torch.int64` 设备张量，形状为 `dg._C._sync_trace_shape`，起始地址按 128 B 对齐。与输出同卡，在原流搬出完成之前保持张量存活，避免并发复用。
+
+单次调用占 16 KiB。[格式定义](afd_deep_gemm/include/deep_gemm/sync_timing.hpp)按 Cube、AIV0、AIV1、AIV0 内的 SIMT 元数据函数分四个平面，各含 32 个物理核、每核 16 个 64 位值。各写入者独占一行。前三个平面用系统时钟，第四个平面只取本核 `clock64()` 差值。每个元数据核只累加其负责的本地专家有效行数，所有核求和即本 rank 的实际路由数，包含冗余物理专家收到的有效路由。此分支的同步打点尚未编译或经硬件验证。
 
 ## 八卡对比
 
