@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
+from capacity import oversized_only
 from data import CONTEXT, MBT, WARM_BUDGET, check, save
 from jit_audit import jit_audit
 from vllm.inputs.engine import tokens_input
@@ -106,7 +107,7 @@ class Recorder:
             rewind = mark(request, num_hit_tokens, window_loaded)
             need = request.num_tokens - num_hit_tokens + rewind
             key = request.request_id
-            if need > MBT or window_loaded:
+            if (need > MBT and os.getenv("AFD_KV97") != "1") or window_loaded:
                 raise RuntimeError(
                     f"APC admission {key} length={request.num_tokens} "
                     f"hit={num_hit_tokens} replay={rewind} need={need} limit={MBT}"
@@ -287,6 +288,8 @@ def phase(engine, core, runner, group, rank, target, rows, hot, sp):
     seen = set()
     with ExitStack() as stack:
         if hot:
+            if os.getenv("AFD_KV97") == "1":
+                stack.enter_context(oversized_only(rec.s))
             rec.attach(stack)
             if os.environ.get("AFD_AUDIT_TRITON") == "1":
                 stack.enter_context(jit_audit(target / f"jit_audit{rank}.json", rec))
@@ -297,6 +300,7 @@ def phase(engine, core, runner, group, rank, target, rows, hot, sp):
         torch.npu.synchronize()
         dist.barrier(group=group)
         first_task = runner.connector.dispatched
+        first_slots = [s.generation for s in runner.connector.buffer.slots]
         t0 = last = clock()
         while engine.has_unfinished_requests():
             rec.step += 1
@@ -321,15 +325,16 @@ def phase(engine, core, runner, group, rank, target, rows, hot, sp):
                 )
                 seen.add(key)
                 done.append((key, now, o.num_cached_tokens, rec.step))
-            if not hot and rank == 0 and rec.step % 200 == 0:
+            if rank == 0 and rec.step % (10 if hot else 100) == 0:
                 print(
-                    f"BENCH warm step={rec.step} rank0_done={len(done)} "
+                    f"BENCH {kind} step={rec.step} rank0_done={len(done)} "
                     f"elapsed={(now - t0) / 1e9:.2f}s",
                     flush=True,
                 )
         torch.npu.synchronize()
         t1 = clock()
         last_task = runner.connector.dispatched
+        last_slots = [s.generation for s in runner.connector.buffer.slots]
         if hot and os.environ.get("AFD_PROFILE_HOT") == "1":
             dist.barrier(group=group)
             save(
@@ -380,6 +385,8 @@ def phase(engine, core, runner, group, rank, target, rows, hot, sp):
         config=config,
         first_task=first_task,
         last_task=last_task,
+        first_slots=first_slots,
+        last_slots=last_slots,
         cleanup=drain,
         meta=meta,
         keys=keys,

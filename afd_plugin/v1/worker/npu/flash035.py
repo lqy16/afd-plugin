@@ -58,6 +58,13 @@ def reserve_flashmla_workspaces(attn, num_ubatches: int) -> None:
     handle = attn.register_forward_pre_hook(reserve_second)
 
 
+def _apc_without_engram():
+    return (
+        os.environ.get("AFD_VA035_APC") == "1"
+        and os.environ.get("AFD_KV97") == "1"
+    )
+
+
 class FlashAttentionWorker(NPUWorker):
     def _init_workspace_and_model_runner(self) -> None:
         # 9191355f fixes the native workspace count to one. Enable DBO at
@@ -79,9 +86,14 @@ class FlashAttentionWorker(NPUWorker):
             or config.speculative_config
             or p.use_sequence_parallel_moe
             or not config.cache_config.swa_bounded_replay
-            or not config.engram_config
-            or not config.engram_config.dp_shared_memory
-            or not config.engram_config.cpu_offload
+            or (
+                not _apc_without_engram()
+                and (
+                    not config.engram_config
+                    or not config.engram_config.dp_shared_memory
+                    or not config.engram_config.cpu_offload
+                )
+            )
             or (
                 config.cache_config.enable_prefix_caching
                 and os.environ.get("AFD_VA035_APC") != "1"
@@ -144,8 +156,8 @@ class FlashRunner(NPUModelRunner):
         if (
             not isinstance(language, FlashLanguageModel)
             or not language.use_flashmla
-            or not model.has_engram
-            or not model.engram_dp_shared_memory
+            or model.has_engram == _apc_without_engram()
+            or (model.has_engram and not model.engram_dp_shared_memory)
             or model.decoder_replay_layers is None
             or model.decoder_replay_start != REPLAY_START
             or model.decoder_replay_layers.write_batch_kv is None

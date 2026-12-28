@@ -144,7 +144,10 @@ def main(mode):
     else:
         ffn = account(reports, workers)
         print("VAR FFN", ffn)
-        report(RUN, ffn)
+        if os.environ.get("AFD_KV97") == "1":
+            save(RUN / "ffn.json", ffn)
+        else:
+            report(RUN, ffn)
     save(
         RUN.parent / (mode + ".json"),
         dict(run=RUN.name, job=os.getenv("RELAY_JOB_ID"), kv=kv),

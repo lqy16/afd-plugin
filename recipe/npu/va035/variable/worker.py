@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Native reference or an A/F worker for the in-process variable-length replay."""
 
+import os
 import sys
 import traceback
 from contextlib import nullcontext
@@ -130,6 +131,8 @@ def attention(mode, workload, abort):
     perf = mode in ("apc-jit", "apc-bench")
     if perf:
         warm, work = paired(RANK)
+        if os.environ.get("AFD_KV97") == "1":
+            opts["hf_overrides"] = {"engram_layer_ids": [], "engram_num_embeddings": []}
     if RANK == 0:
         print("VAR START", mode, opts, flush=True)
     if native:
@@ -179,7 +182,7 @@ def attention(mode, workload, abort):
         force=get_ascend_config().enable_force_eplb,
         redundant=p.eplb_config.num_redundant_experts,
         engram=bool(runner.model.language_model.model.has_engram),
-        shared=cfg.engram_config.dp_shared_memory,
+        shared=bool(cfg.engram_config and cfg.engram_config.dp_shared_memory),
         apc=cfg.cache_config.enable_prefix_caching,
         block=cfg.cache_config.block_size,
         window=s.prefix_replay_tokens,
@@ -203,12 +206,15 @@ def attention(mode, workload, abort):
                 "ep",
                 "chunked",
                 "async_scheduling",
-                "engram",
-                "shared",
                 "apc",
                 "bounded",
                 "deepselect",
             )
+        )
+        and (
+            not active["engram"]
+            if os.environ.get("AFD_KV97") == "1"
+            else active["engram"] and active["shared"]
         )
         and active["context"] == CONTEXT
         and active["slots"] == workload.slots
