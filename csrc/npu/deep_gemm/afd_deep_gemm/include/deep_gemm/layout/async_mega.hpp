@@ -116,8 +116,9 @@ constexpr uint64_t kSlotBytes = kInlineStage ? kA.num_aligned_bytes :
 static_assert(kForeign.end <= kStageOffset && kStageOffset + kStageBytes <= kSlotBytes);
 constexpr uint64_t kABytes = kStart + kSlots * kSlotBytes;
 constexpr uint64_t kMaxFBytes = kFBytes<1> > kFBytes<4> ? kFBytes<1> : kFBytes<4>;
-constexpr uint64_t kBytes = aligned(kABytes > kMaxFBytes ? kABytes : kMaxFBytes, 2ull << 20);
-static_assert(kFBytes<1> <= kBytes && kFBytes<2> <= kBytes && kFBytes<4> <= kBytes);
+constexpr uint64_t kTimingBase = aligned(kABytes > kMaxFBytes ? kABytes : kMaxFBytes, 2ull << 20);
+static_assert(kFBytes<1> <= kTimingBase && kFBytes<2> <= kTimingBase && kFBytes<4> <= kTimingBase);
+constexpr uint64_t kBytes = kTimingBase + dg_return::trace_bytes;
 constexpr __aicore__ uint64_t slot_offset(uint32_t slot) {
     return kStart + slot * kSlotBytes;
 }
@@ -126,6 +127,11 @@ constexpr __aicore__ uint64_t slot_offset(uint32_t slot) {
 using GM = __gm__ uint8_t*;
 __aicore__ inline GM local_base(layout::SymBuffer sym) {
     return __builtin_bit_cast(GM, static_cast<uint64_t>(sym.base));
+}
+__aicore__ inline uint64_t tick_ns() { return static_cast<uint64_t>(asc_get_system_cycle()); }
+__aicore__ inline __gm__ uint64_t* timing_a(GM base, uint32_t slot, uint64_t tag) {
+    return reinterpret_cast<__gm__ uint64_t*>(base + kTimingBase) +
+           ((generation(tag) - 1) * kSlots + slot) * dg_return::a_words;
 }
 __aicore__ inline GM peer(layout::SymBuffer sym, uint32_t rank) {
     const auto offset = asc_load_dev(reinterpret_cast<__gm__ uint64_t*>(sym.offsets) + rank);

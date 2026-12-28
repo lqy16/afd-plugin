@@ -70,3 +70,16 @@ Framework settings for 4K are unchanged apart from the four-op path,
 interleaved order and the default merge limit. For 32K prefill use
 INPUT_LEN=32768, AFD_MBT=65536, NATIVE_MBT=32768 and AFD_MAX_MBT=65536.
 The shared context limit then becomes 32896 without a source edit.
+
+## Finite CLOS timing branch
+
+Use this instrumented build only for short offline runs. It reserves an
+additional 32 MiB per device for up to 16384 generations per A slot and
+65536 F submissions including idle steps. It does not wrap. Attach
+`AFD_TIMING_DIR` to save rank-local binary data at drain. In this branch
+the normal FFN entry records aggregate waits plus ticket timestamps.
+Leave the separate `AFD_DG_FFN_PROFILE` output disabled. Device ticks and
+AI CPU monotonic timestamps are separate clocks. The AI CPU clock measures
+the grant-to-completion envelope, including CCU launch and publication
+overhead. Two independent AIV observers sample readiness of the shared
+path and the return. The old single-window cursor is not used.

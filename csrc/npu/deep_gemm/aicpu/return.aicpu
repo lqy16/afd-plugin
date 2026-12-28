@@ -11,34 +11,54 @@ void publish(Flag& f, uint64_t value) {
     __atomic_store_n(&f.value, value, __ATOMIC_RELEASE);
     AscendC::DataStoreBarrier();
 }
-uint64_t now_us() {
+uint64_t now_ns() {
     timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return uint64_t(ts.tv_sec) * 1000000 + ts.tv_nsec / 1000;
+    return uint64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
 }
 } // namespace
 
-// The completion invocation is ordered behind the built-in AICPU BatchGet
-// tasks on the *same* stream. No access to another engine's CQ or doorbell.
+// The second invocation follows all CCU READs on the same stream.
+// All timestamps below are local CLOCK_MONOTONIC. Do not subtract a
+// timestamp from another engine or convert poll count to elapsed time.
 extern "C" __global__ __aicpu__ uint32_t DgShardReturn(void* args) {
     const auto& cmd = *static_cast<const Command*>(args);
     auto& m = *reinterpret_cast<Mailbox*>(cmd.base);
     auto& s = m.slot[cmd.slot];
+    auto* record = reinterpret_cast<volatile uint64_t*>(cmd.timing);
+    const auto start = now_ns();
     if (cmd.complete) {
         if (load(s.granted) != cmd.tag || load(m.error)) return 1;
         asm volatile("dmb sy" ::: "memory");
+        record[10] = start;
+        record[11] = now_ns();
         publish(s.ready,cmd.tag);
         return 0;
     }
-    const auto start = now_us();
+    uint64_t seen[owners + 1]{};
+    unsigned mask = 0, polls = 0, initial = 0;
     for (;;) {
-        bool all = load(s.requested) == cmd.tag;
-        for (auto& f : m.done[cmd.slot]) all &= load(f) == cmd.tag;
-        if (all && (load(s.ready)>>32)+1 == (cmd.tag>>32)) {
+        unsigned current = load(s.requested) == cmd.tag;
+        for (unsigned i=0;i<owners;++i)
+            current |= unsigned(load(m.done[cmd.slot][i]) == cmd.tag) << (i + 1);
+        if (!polls++) initial = current;
+        if (current != mask) {
+            const auto ns = now_ns();
+            for (unsigned i=0;i<=owners;++i)
+                if ((current & (1u<<i)) && !seen[i]) seen[i] = ns;
+            mask = current;
+        }
+        if (mask == 31 && (load(s.ready)>>32)+1 == (cmd.tag>>32)) {
+            record[0] = cmd.tag;
+            record[1] = start;
+            for (unsigned i=0;i<=owners;++i) record[2+i] = seen[i];
+            record[7] = initial;
+            record[8] = polls;
+            record[9] = now_ns();
             publish(s.granted,cmd.tag);
             return 0;
         }
-        if (load(m.stop) || load(m.error) || now_us()-start > uint64_t(cmd.timeout_s)*1000000) {
+        if (load(m.stop) || load(m.error) || now_ns()-start > uint64_t(cmd.timeout_s)*1000000000) {
             publish(m.error, 1+cmd.slot);
             return 1;
         }

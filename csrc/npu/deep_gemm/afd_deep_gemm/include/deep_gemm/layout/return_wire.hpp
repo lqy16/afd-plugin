@@ -17,7 +17,14 @@ struct Mailbox {
     Flag stop;
     Flag error;
 };
-struct Command { uint64_t base, tag; uint32_t slot, complete, poll_us, timeout_s; };
+// Diagnostic branch only. Reserve a private, zeroed region at the end of
+// each registration. F serials start at one. Independent A generations are
+// interleaved by slot. No wrap and no counters shared between writers.
+constexpr uint32_t trace_bytes = 32u << 20;
+constexpr uint32_t a_words = 128, f_words = 64, gate_word = 64;
+constexpr uint32_t a_generations = trace_bytes / (slots * a_words * 8u);
+constexpr uint32_t f_steps = trace_bytes / (f_words * 8u);
+struct Command { uint64_t base, tag; uint32_t slot, complete, poll_us, timeout_s; uint64_t timing; };
 struct Params {
     uint64_t base;
     uint64_t output[slots], stage[slots], region_bytes;

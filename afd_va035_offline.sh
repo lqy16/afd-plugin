@@ -6,7 +6,7 @@ root=$(cd "$(dirname "$0")" && pwd -P)
 cd "$root"
 mode=${1:-check}
 case "$mode" in
-  build|check|full|smoke|accuracy|calibrate|benchmark|profile|native-accuracy|native-benchmark) ;;
+  build|check|full|smoke|accuracy|calibrate|benchmark|profile|native-accuracy|native-benchmark|native-profile) ;;
   *) echo "Unsupported VA035 mode $mode" >&2; exit 2 ;;
 esac
 # The relay runs directly inside the container and skips docker exec.

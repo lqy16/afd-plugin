@@ -266,3 +266,10 @@ For this experimental branch see [Nova return](../../../csrc/npu/deep_gemm/NOVA_
 Use `AFD_DG_COMBINE_TRANSPORT=urma`, `AFD_DG_SOURCE_ORDER=interleaved` and
 `AFD_DG_MERGE_LIMIT=8` (or 1 for a single ticket). Rebuild in this checkout
 before running. The CCU shared object is a separate build product.
+
+## CLOS timing experiment
+
+The [timing build](../../../csrc/npu/deep_gemm/NOVA_RETURN.md#finite-clos-timing-branch)
+supports a bounded, drained 32K unmerged run. Set `AFD_TIMING_DIR` to a
+different empty directory for each phase. `native-profile` uses msprof
+with eight native workers and does not instrument the native operator.

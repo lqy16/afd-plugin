@@ -90,6 +90,7 @@ struct Endpoint {
 
     void check_ticket(uint32_t slot, uint64_t tag) const {
         DJ_HOST_ASSERT(rank < kAttention && slot < kSlots && generation(tag) > 0);
+        DJ_HOST_ASSERT(generation(tag) <= dg_return::a_generations, "A timing buffer exhausted");
         DJ_HOST_ASSERT(layer(tag) < layers.size() && rows(tag) <= kCapacity);
     }
 };

@@ -649,10 +649,10 @@ def run(mode, workload: FlashWorkload, abort: threading.Event):
         dist.barrier(group=group)
         mode = "calibrate"
     requests, sp = exercise(mode, workload, llm, runner, report)
-    if mode in ("calibrate", "benchmark", "native-benchmark", "profile"):
-        warm = 3 if mode == "profile" else 10
+    if mode in ("calibrate", "benchmark", "native-benchmark", "profile", "native-profile"):
+        warm = 3 if mode in ("profile", "native-profile") else 10
         llm.generate(requests * warm, sp, use_tqdm=False)
-        if mode == "profile":
+        if mode in ("profile", "native-profile"):
             report["profile"] = measured(llm, runner, requests * 3, sp, group, workload)
         else:
             # Use the same number of iterations on every DP, including native

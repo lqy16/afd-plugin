@@ -347,7 +347,7 @@ def supervise(mode, native):
             env = dict(
                 os.environ, ASCEND_RT_VISIBLE_DEVICES=mask, AFD_UNION_PORT=str(union)
             )
-            if mode == "profile":
+            if mode in ("profile", "native-profile"):
                 folder = RUN / "profile" / role
                 folder.mkdir(parents=True)
                 command = [
@@ -587,12 +587,12 @@ def summary(mode, native, signature):
             results["ratio_to_native"] = (
                 results["input_tps"] / read(reference)["input_tps"]
             )
-    if mode == "profile":
+    if mode in ("profile", "native-profile"):
         found = sorted((RUN / "profile").rglob("op_summary*.csv"))
         check(
             all(
-                len(list((RUN / "profile" / role).rglob("op_summary*.csv"))) >= A_RANKS
-                for role in ("A", "F")
+                len(list((RUN / "profile" / role).rglob("op_summary*.csv"))) >= (TOTAL_CARDS if native else A_RANKS)
+                for role in (("A",) if native else ("A", "F"))
             ),
             "Missing msprof exports",
         )

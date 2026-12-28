@@ -551,6 +551,7 @@ __global__ __mix__(1, 2) void async_attn_recv_impl(layout::SymBuffer sym, uint32
                                                   __gm__ bfloat16_t* output) {
     static_assert(CP == 1 || CP == 2 || CP == 4);
     asc_init();
+    const auto entry = tick_ns();
     const auto core = static_cast<uint32_t>(block_idx);
     const auto buffer = local_base(sym) + slot_offset(slot);
     const uint32_t count = rows(tag);
@@ -571,9 +572,48 @@ __global__ __mix__(1, 2) void async_attn_recv_impl(layout::SymBuffer sym, uint32
     const auto sub = static_cast<uint32_t>(asc_get_sub_block_id());
     if (sub == 1)
         aiv1_epilogue_comm<kA, false>(buffer, count, sym.rank_idx, clamp, core);
+    // Two observers on distinct subblock-0 lanes. One observes the return
+    // as it arrives, the other observes the independent shared-expert gate.
+    // Neither publishes progress. All readers still take both original waits.
+    const auto local_done = tick_ns();
+    uint64_t grant = 0, state = 0, shared = 0;
+    if (core == 0 && sub == 0) {
+        auto m = &control(local_base(sym))->mail;
+        const auto ready = asc_load_dev(&m->slot[slot].ready.value);
+        const auto granted = asc_load_dev(&m->slot[slot].granted.value);
+        state = ready == tag ? 2u : (granted == tag ? 1u : 0u);
+        if (state == 0) {
+            comm::wait_until([&]() __aicore__ {
+                if (asc_load_dev(&m->slot[slot].granted.value) == tag) return true;
+                if (asc_load_dev(&m->error.value)) trap();
+                comm::backoff();
+                return false;
+            }, [&]() __aicore__ { comm::print_local_timeout(sym.rank_idx); });
+        }
+        grant = tick_ns();
+    }
+    if (core == 1 && sub == 0) {
+        const auto needed = min(ceil_div(count, BLOCK_M) * kA.config.get_num_linear2_n_blocks(), kNumAICores);
+        comm::wait_for_block<kA>(buffer, sym.rank_idx, layout::kLinear2Ready, 0, needed);
+        shared = tick_ns();
+    }
     wait_for_return(sym, slot, tag);
+    const auto returned = tick_ns();
     auto staging = reinterpret_cast<__gm__ bfloat16_t*>(buffer + kStageOffset);
     combine_reduce(buffer, output, count, sym, core * 2 + sub, staging);
+    const auto finish = tick_ns();
+    if (core * 2 + sub < 3) {
+        auto record = timing_a(local_base(sym),slot,tag) + 80 + (core * 2 + sub) * 16;
+        asc_store_dev(record,tag);
+        asc_store_dev(record+1,entry);
+        asc_store_dev(record+2,local_done);
+        asc_store_dev(record+3,grant);
+        asc_store_dev(record+4,returned);
+        asc_store_dev(record+5,finish);
+        asc_store_dev(record+6,state);
+        asc_store_dev(record+7,shared);
+        asc_sync_data_barrier(DSB_DDR);
+    }
     asc_sync_block_arrive(PIPE_MTE2, kCleanupReadyID);
 }
 

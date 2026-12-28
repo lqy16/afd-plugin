@@ -9,7 +9,9 @@ using namespace split;
 #ifndef AFD_DG_FFN_PROFILE
 #define AFD_DG_FFN_PROFILE 0
 #endif
-constexpr bool kProfile = AFD_DG_FFN_PROFILE != 0;
+// This timing branch reuses the existing aggregate per-claim counters.
+constexpr bool kProfile = true;
+constexpr bool kWindowTrace = AFD_DG_FFN_PROFILE == 0;
 
 __aicore__ inline uint64_t cycle() {
     if constexpr (kProfile)
@@ -214,6 +216,14 @@ __aicore__ inline void claim(__gm__ Control* ctl, GM base, uint64_t step,
         asc_store_dev(profile, step);
         asc_store_dev(profile + 1, found - begin);
         asc_store_dev(profile + 2, ready - found);
+        if constexpr (kWindowTrace) {
+            asc_store_dev(profile + 32, begin);
+            asc_store_dev(profile + 33, found);
+            asc_store_dev(profile + 34, ready);
+            asc_store_dev(profile + 35, tag);
+            asc_store_dev(profile + 36, static_cast<uint64_t>(selection));
+            asc_store_dev(profile + 37, static_cast<uint64_t>(routes));
+        }
     }
     asc_store_dev(&ctl->claim_step.value, step);
     asc_sync_data_barrier(DSB_DDR);
