@@ -9,6 +9,7 @@
 #include <hccl/hccl_res.h>
 #include <deep_gemm/layout/return_wire.hpp>
 #include "ccu_kernel.hpp"
+#include "../csrc/backends/clos.hpp"
 #include <cstdio>
 #include <memory>
 
@@ -93,10 +94,13 @@ int setup(Service& svc, HcclComm comm, unsigned rank, unsigned slot, unsigned x,
     h.thread=thread;
     CommLink* links=nullptr;
     uint32_t count=0;
-    CHECK(HcclRankGraphGetLinks(comm,0,rank,other,&links,&count));
+    CHECK(HcclRankGraphGetLinks(comm,deep_gemm::clos::kLayer,rank,other,&links,&count));
     unsigned j=0;
     while (j<count && links[j].linkAttr.linkProtocol!=COMM_PROTOCOL_UBC_CTP) ++j;
-    if (j==count) return -4;
+    if (j==count) {
+        std::fprintf(stderr, "Missing CLOS UBC_CTP link from %u to %u for ShardReturn\n", rank, other);
+        return -4;
+    }
     HcclChannelDesc desc{};
     CHECK(HcclChannelDescInit(&desc,1));
     desc.remoteRank=other;
@@ -105,6 +109,7 @@ int setup(Service& svc, HcclComm comm, unsigned rank, unsigned slot, unsigned x,
     desc.localEndpoint=links[j].srcEndpointDesc;
     desc.remoteEndpoint=links[j].dstEndpointDesc;
     CHECK(HcclChannelAcquire(comm,COMM_ENGINE_CCU,&desc,1,&h.channels[d-1]));
+    deep_gemm::clos::log_link("CCU", rank, other, links[j]);
     h.remote[d-1]=remote[other][0];
     h.remote_key[d-1]=remote[other][1];
     return h.remote[d-1] ? 0 : -6;

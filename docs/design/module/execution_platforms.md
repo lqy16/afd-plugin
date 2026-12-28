@@ -435,7 +435,9 @@ variables, or test markers. See
 ### Nova four-operation experimental branch
 
 The A5 URMA path in `csrc/npu/deep_gemm/**` owns both the eight-rank
-URMA queues and the two per-slot CCU return streams. The CP1 VA035
+URMA queues and the two per-slot CCU return streams. The shared host
+selector in `csrc/npu/deep_gemm/csrc/backends/clos.hpp` pins both engines
+to CLOS layer ID 1 on the A5 topology. The CP1 VA035
 connector supplies the four-A bootstrap and starts ShardReturn. All F
 owners must retire their WRITEs before publishing a member's original
 ticket. An AICPU gate checks those four tickets and a second AICPU task

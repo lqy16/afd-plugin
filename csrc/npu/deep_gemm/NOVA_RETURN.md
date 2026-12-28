@@ -9,6 +9,13 @@ to that band's endpoint and slot. A source publishes no new generation
 before its previous Recv. The F output ring and CQ fence period stay at
 48 and 16 M blocks for the tested capacities.
 
+On this A5 target the URMA input scatter and the CCU return both request
+CLOS layer ID 1. The input scatter previously used the second layer in the
+eight-rank graph, already CLOS here. The return previously used MESH layer
+0. Missing CLOS links fail setup. The `DG_LINK` records identify the
+engine, source, destination, layer, hop count and endpoint fingerprints.
+The two CCU slots acquire their channels separately.
+
 Each original A waits on its own four F completions using an AICPU task.
 CCU pulls the other three bands, up to 240 MiB per peer per launch. A second
 AICPU task on the same stream publishes ready. Two slots use separate

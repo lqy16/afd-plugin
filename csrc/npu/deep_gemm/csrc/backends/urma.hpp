@@ -14,6 +14,7 @@
 #include <hcomm/hcomm_channel.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 #include <deep_jit/backend/ascend/driver.hpp>
+#include "clos.hpp"
 
 #define DG_HCOMM_CHECK(cmd) \
 do { \
@@ -42,8 +43,9 @@ struct UrmaChannels {
         uint32_t* layers = nullptr;
         uint32_t num_layers = 0;
         DG_HCOMM_CHECK(HcclRankGraphGetLayers(comm, &layers, &num_layers));
-        DJ_HOST_ASSERT(num_layers >= 2);
-        const auto layer = layers[1];
+        constexpr uint32_t layer = clos::kLayer;
+        DJ_HOST_ASSERT(layers && std::find(layers, layers + num_layers, layer) != layers + num_layers,
+                       "Missing CLOS layer {} for URMA rank {}", layer, rank_idx);
         std::vector<CommLink> peers;
         for (uint32_t peer_idx = 0; peer_idx < num_ranks; ++ peer_idx) {
             if (peer_idx == rank_idx)
@@ -56,6 +58,7 @@ struct UrmaChannels {
                 ++ link_idx;
             DJ_HOST_ASSERT(link_idx < num_links, "No UBC_CTP link to rank {}", peer_idx);
             peers.push_back(links[link_idx]);
+            clos::log_link("AIV", rank_idx, peer_idx, peers.back());
         }
         const auto& local = peers.front().srcEndpointDesc;
         for (const auto& peer: peers) {
