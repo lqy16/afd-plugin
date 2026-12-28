@@ -6,14 +6,12 @@ import sys
 import time
 import traceback
 from contextlib import ExitStack, nullcontext
-from capacity import oversized_only
-from prefill_cache import reuse_swa_indices
-from jit_audit import jit_audit
 from functools import wraps
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from capacity import OversizeAdmission
 from inputs import (
     BLOCK,
     CONTEXT,
@@ -27,6 +25,8 @@ from inputs import (
     read,
     save,
 )
+from jit_audit import jit_audit
+from prefill_cache import reuse_swa_indices
 
 clock = time.monotonic_ns
 
@@ -245,6 +245,9 @@ class Recorder:
             self.runner.execute_model,
         )
 
+        admission = OversizeAdmission(self.s, MBT)
+        needs = {}
+
         @wraps(mark)
         def replay(request, num_hit_tokens, window_loaded):
             rewind = mark(request, num_hit_tokens, window_loaded)
@@ -256,6 +259,8 @@ class Recorder:
                     f"hit={num_hit_tokens} replay={rewind} need={need} limit={MBT}"
                 )
             self.hits[key] = (int(num_hit_tokens), int(rewind))
+            needs[key] = (num_hit_tokens, rewind, need)
+            admission.consider(need, not self.tried)
             self.tried.append((key, need))
             return rewind
 
@@ -264,7 +269,7 @@ class Recorder:
             self.tried = []
             before = self.s.get_request_counts()
             depth = len(self.core.batch_queue or ())
-            out = schedule(*args, **kw)
+            out = admission.schedule(schedule, needs, *args, **kw)
             running, waiting = self.s.get_request_counts()
             left = MBT - out.total_num_scheduled_tokens
             missed = [
@@ -393,7 +398,6 @@ def phase(engine, core, runner, group, rank, target, rows, hot, sp):
             from sync_capture import SyncCapture
 
             trace = None
-            stack.enter_context(oversized_only(rec.s))
             rec.attach(stack)
             if os.environ.get("AFD_DG_SYNC_TIMING") == "1":
                 trace = SyncCapture(target, rank, kind, 192)
@@ -434,7 +438,8 @@ def phase(engine, core, runner, group, rank, target, rows, hot, sp):
                 done.append((key, now, o.num_cached_tokens, rec.step))
             if rank == 0 and rec.step % (10 if hot else 100) == 0:
                 print(
-                    f"BENCH {kind} step={rec.step} rank0_done={len(done)} elapsed={(now - t0) / 1e9:.2f}s",
+                    f"BENCH {kind} step={rec.step} rank0_done={len(done)} "
+                    f"elapsed={(now - t0) / 1e9:.2f}s",
                     flush=True,
                 )
         torch.npu.synchronize()

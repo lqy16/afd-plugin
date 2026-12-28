@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
-from capacity import oversized_only
+from capacity import OversizeAdmission
 from data import CONTEXT, MBT, WARM_BUDGET, check, save
 from jit_audit import jit_audit
 from vllm.inputs.engine import tokens_input
@@ -102,6 +102,9 @@ class Recorder:
             self.runner.execute_model,
         )
 
+        admission = OversizeAdmission(self.s, MBT)
+        needs = {}
+
         @wraps(mark)
         def replay(request, num_hit_tokens, window_loaded):
             rewind = mark(request, num_hit_tokens, window_loaded)
@@ -113,6 +116,8 @@ class Recorder:
                     f"hit={num_hit_tokens} replay={rewind} need={need} limit={MBT}"
                 )
             self.hits[key] = (int(num_hit_tokens), int(rewind))
+            needs[key] = (num_hit_tokens, rewind, need)
+            admission.consider(need, not self.tried)
             self.tried.append((key, need))
             return rewind
 
@@ -121,7 +126,7 @@ class Recorder:
             self.tried = []
             before = self.s.get_request_counts()
             depth = len(self.core.batch_queue or ())
-            out = schedule(*args, **kw)
+            out = admission.schedule(schedule, needs, *args, **kw)
             running, waiting = self.s.get_request_counts()
             left = MBT - out.total_num_scheduled_tokens
             missed = [
@@ -288,8 +293,6 @@ def phase(engine, core, runner, group, rank, target, rows, hot, sp):
     seen = set()
     with ExitStack() as stack:
         if hot:
-            if os.getenv("AFD_KV97") == "1":
-                stack.enter_context(oversized_only(rec.s))
             rec.attach(stack)
             if os.environ.get("AFD_AUDIT_TRITON") == "1":
                 stack.enter_context(jit_audit(target / f"jit_audit{rank}.json", rec))

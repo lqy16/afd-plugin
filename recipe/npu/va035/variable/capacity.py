@@ -1,31 +1,39 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Allow a fresh full-sized chunk only when the uncached request exceeds MBT."""
-
-import inspect
-import textwrap
-from contextlib import contextmanager
-from types import MethodType
-from unittest.mock import patch
+"""Per-admission exception for requests larger than the entire step budget."""
 
 
-@contextmanager
-def oversized_only(scheduler):
-    # Patch just this scheduler instance for the formal replay. The unmodified
-    # VA0.35 scheduler rejects every oversized prompt indefinitely in this mode.
-    # Keep its other caps, queue order, KV allocation and replay accounting.
-    original = scheduler.schedule.__func__
-    code = textwrap.dedent(inspect.getsource(original))
-    guard = "and num_new_tokens > request_token_budget"
-    if code.count(guard) != 1 or scheduler.scheduler_config.enable_chunked_prefill:
-        raise RuntimeError("Unexpected VA0.35 scheduling policy")
-    # ### PATCH START: a request bigger than a whole step can start on an empty step
-    code = code.replace(
-        guard,
-        guard + " and (num_new_tokens <= self.max_num_scheduled_tokens"
-        " or request_token_budget != self.max_num_scheduled_tokens)",
-    )
-    # ### PATCH END: use the normal min() and RUNNING continuation path
-    ns = {}
-    exec(compile(code, "<apc97 admission>", "exec"), original.__globals__, ns)
-    with patch.object(scheduler, "schedule", MethodType(ns["schedule"], scheduler)):
-        yield
+class OversizeAdmission:
+    def __init__(self, scheduler, budget):
+        self.config = scheduler.scheduler_config
+        self.budget = budget
+        self.remaining = {}
+        if self.config.enable_chunked_prefill:
+            raise RuntimeError("Hot replay must start with chunking disabled")
+
+    def consider(self, need, first):
+        # Called immediately after VA's prefix lookup and bounded rewind.
+        # Only start an oversize request on an empty step. Other WAITING
+        # requests see the ordinary no-chunk policy, even on a tail step.
+        self.config.enable_chunked_prefill = bool(
+            first and not self.remaining and need > self.budget
+        )
+
+    def schedule(self, delegate, admitted, *args, **kwargs):
+        try:
+            result = delegate(*args, **kwargs)
+        finally:
+            self.config.enable_chunked_prefill = False
+        for key, part in result.num_scheduled_tokens.items():
+            if key in self.remaining:
+                need = self.remaining.pop(key)
+            elif key in admitted:
+                need = admitted[key][2]
+                if need > self.budget and part != self.budget:
+                    raise RuntimeError(f"Oversize request did not start alone {key}")
+                if need <= self.budget and part != need:
+                    raise RuntimeError(f"Unexpected split {key}")
+            else:
+                raise RuntimeError(f"Missing admission for {key}")
+            if need > part:
+                self.remaining[key] = need - part
+        return result
