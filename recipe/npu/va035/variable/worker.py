@@ -14,6 +14,7 @@ import torch
 import torch.distributed as dist
 from data import BLOCK, CONTEXT, MBT, SEQS, WIDTH, check, paired, save
 from measure import phase, policy, settle
+from prefill_cache import reuse_swa_indices
 from roles import RANK, RUN, memory, standalone
 from vllm import LLM, SamplingParams
 from vllm.distributed.parallel_state import get_dp_group
@@ -243,8 +244,9 @@ def attention(mode, workload, abort):
     dist.barrier(group=group)
     result = dict(rank=RANK)
     if perf:
-        phase(engine, core, runner, group, RANK, RUN, warm, False, sp)
-        phase(engine, core, runner, group, RANK, RUN, work, True, sp)
+        with reuse_swa_indices():
+            phase(engine, core, runner, group, RANK, RUN, warm, False, sp)
+            phase(engine, core, runner, group, RANK, RUN, work, True, sp)
     else:
         with patch.object(conn, "force_eplb_ids", None) if conn else nullcontext():
             result["answers"] = validation(
