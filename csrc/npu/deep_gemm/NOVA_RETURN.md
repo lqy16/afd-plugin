@@ -74,8 +74,8 @@ The shared context limit then becomes 32896 without a source edit.
 ## Finite CLOS timing branch
 
 Use this instrumented build only for short offline runs. It reserves an
-additional 32 MiB per device for up to 16384 generations per A slot and
-65536 F submissions including idle steps. It does not wrap. Attach
+additional 128 MiB per device for up to 65536 generations per A slot and
+262144 F submissions including idle steps. It does not wrap. Attach
 `AFD_TIMING_DIR` to save rank-local binary data at drain. In this branch
 the normal FFN entry records aggregate waits plus ticket timestamps.
 Leave the separate `AFD_DG_FFN_PROFILE` output disabled. Device ticks and
