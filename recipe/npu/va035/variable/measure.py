@@ -287,6 +287,7 @@ def phase(engine, core, runner, group, rank, target, rows, hot, sp):
         torch.npu.synchronize()
         dist.barrier(group=group)
         first_task = runner.connector.dispatched
+        first_slots = [s.generation for s in runner.connector.buffer.slots]
         t0 = last = clock()
         while engine.has_unfinished_requests():
             rec.step += 1
@@ -319,6 +320,7 @@ def phase(engine, core, runner, group, rank, target, rows, hot, sp):
         torch.npu.synchronize()
         t1 = clock()
         last_task = runner.connector.dispatched
+        last_slots = [s.generation for s in runner.connector.buffer.slots]
     check(len(done) == len(rows), f"{kind} finished={len(done)} expected={len(rows)}")
     dist.barrier(group=group)
     drain = settle(engine, core)
@@ -351,6 +353,8 @@ def phase(engine, core, runner, group, rank, target, rows, hot, sp):
         config=config,
         first_task=first_task,
         last_task=last_task,
+        first_slots=first_slots,
+        last_slots=last_slots,
         cleanup=drain,
         meta=meta,
         keys=keys,
