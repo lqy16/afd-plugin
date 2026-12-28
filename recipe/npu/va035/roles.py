@@ -123,7 +123,13 @@ def standalone(
         connector.close()
     else:
         limit = connector.merge_limit
-        connector.serve(verify_idle=smoke or full)
+        if os.environ.get("AFD_PROFILE_HOT") == "1":
+            from hot_capture import f_capture
+
+            with f_capture(connector, RANK):
+                connector.serve(verify_idle=smoke or full)
+        else:
+            connector.serve(verify_idle=smoke or full)
         claims = torch.stack(connector.receipts).cpu().long().tolist()
         receipts, sizes = unpack_dg_claims(claims, limit)
         if smoke or full:

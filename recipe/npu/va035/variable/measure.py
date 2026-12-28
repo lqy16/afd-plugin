@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Async AFD timing. Keep both children in one parent event interval."""
 
+import os
 from contextlib import ExitStack
 from functools import wraps
 from time import monotonic_ns as clock
@@ -208,6 +209,7 @@ class Recorder:
 
     def begin(self, module, args, kwargs):
         cur = self.active
+        cur.setdefault("host_children_begin", []).append(clock())
         positions = kwargs["positions"] if "positions" in kwargs else args[1]
         cur["rows"].append(int(positions.shape[-1]))
         if len(cur["rows"]) > 1:
@@ -217,6 +219,7 @@ class Recorder:
         cur["start"].record()
 
     def end(self, module, args, out):
+        self.active.setdefault("host_children_end", []).append(clock())
         if len(self.active["rows"]) == 2:
             self.active["stop"].record()
 
@@ -284,6 +287,10 @@ def phase(engine, core, runner, group, rank, target, rows, hot, sp):
     with ExitStack() as stack:
         if hot:
             rec.attach(stack)
+            if os.environ.get("AFD_PROFILE_HOT") == "1":
+                from hot_capture import hot_capture
+
+                stack.enter_context(hot_capture(rank, rec))
         torch.npu.synchronize()
         dist.barrier(group=group)
         first_task = runner.connector.dispatched
@@ -319,6 +326,24 @@ def phase(engine, core, runner, group, rank, target, rows, hot, sp):
         torch.npu.synchronize()
         t1 = clock()
         last_task = runner.connector.dispatched
+        if hot and os.environ.get("AFD_PROFILE_HOT") == "1":
+            dist.barrier(group=group)
+            save(
+                target / f"host_calls{rank}.json",
+                dict(
+                    t0=t0,
+                    t1=t1,
+                    calls=[
+                        [
+                            c["step"],
+                            c["scheduled"],
+                            c["host_children_begin"],
+                            c["host_children_end"],
+                        ]
+                        for c in rec.calls
+                    ],
+                ),
+            )
     check(len(done) == len(rows), f"{kind} finished={len(done)} expected={len(rows)}")
     dist.barrier(group=group)
     drain = settle(engine, core)
