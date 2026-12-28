@@ -10,6 +10,7 @@ from unittest.mock import patch
 import torch
 import torch.distributed as dist
 from data import CONTEXT, MBT, WARM_BUDGET, check, save
+from jit_audit import jit_audit
 from vllm.inputs.engine import tokens_input
 
 from afd_plugin.v1.worker.npu.flash_metrics import verify_stages
@@ -287,6 +288,8 @@ def phase(engine, core, runner, group, rank, target, rows, hot, sp):
     with ExitStack() as stack:
         if hot:
             rec.attach(stack)
+            if os.environ.get("AFD_AUDIT_TRITON") == "1":
+                stack.enter_context(jit_audit(target / f"jit_audit{rank}.json", rec))
             if os.environ.get("AFD_PROFILE_HOT") == "1":
                 from hot_capture import hot_capture
 
@@ -320,7 +323,8 @@ def phase(engine, core, runner, group, rank, target, rows, hot, sp):
                 done.append((key, now, o.num_cached_tokens, rec.step))
             if not hot and rank == 0 and rec.step % 200 == 0:
                 print(
-                    f"BENCH warm step={rec.step} rank0_done={len(done)} elapsed={(now - t0) / 1e9:.2f}s",
+                    f"BENCH warm step={rec.step} rank0_done={len(done)} "
+                    f"elapsed={(now - t0) / 1e9:.2f}s",
                     flush=True,
                 )
         torch.npu.synchronize()
