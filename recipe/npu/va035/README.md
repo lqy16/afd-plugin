@@ -286,7 +286,7 @@ per-forward timings, and a receipt audit. Use the final `apc-bench` metrics
 archive. Per-card rates divide by all eight devices. The steady interval
 counts completions in the intersection of the four independent A windows.
 Only the probe evaluates answer quality. The forced workload is for speed.
- 
+
 ## CLOS timing experiment
 
 The [timing build](../../../csrc/npu/deep_gemm/NOVA_RETURN.md#finite-clos-timing-branch)
@@ -328,3 +328,48 @@ AFD_DG_SYNC_TIMING=1 INPUT_LEN=32768 NATIVE_MBT=32768 \
 `exposed_wait_us` 是上述两段暴露等待的估计之和。`execution_us` 为总耗时扣除该估计值。主对比优先看 `total_us` 和 `execution_us`。该拆分不能精确推导取消等待后的加速比。元数据阶段按 AIV0 的发起、完成点线性映射本核 VF 的相对位置，包含排队误差。分散的短等待可能被漏计。保留的最长路由阻塞段只记录最后一次观察到的对端。等待某个本地共享专家、输入、第一层或输出环的时间仅作诊断，不能再次从主表中扣除。
 
 `vf_*` 列按原版超时常量 1.65 GHz 估算本核持续时间。卡级时间按 A5 系统计数器 1 GHz 换算。原始两类时间戳不直接相减，也不跨卡相减。[设备记录布局](../../../csrc/npu/deep_gemm/README.md#同步计时接口)包含各平面的定义。
+
+## 变长数据集的同步和异步分段计时
+
+适用于 Flash 1017、VA 0.35、P253 镜像。同步版本基于变长脚本 1761afc，保留 DP8 EP8、32 个冗余专家、128 个槽位和 16384 的预算。异步版本在 bb72aa7a 上使用 CLOS 四算子，每卡 32768 行，分成两个微批，256 个槽位，归并上限 1。使用同份离线 ID 和原始片号作为前缀缓存盐。引擎内先分块预热首轮，清空调度队列后保留 KV，再关闭分块回放全部请求。两边每次运行均重新构造 KV。计时结果中的 dummy 使用调度 token 数判别。
+
+在已挂载数据与权重的原始容器中，从插件根目录执行以下 CPU 准备步骤。预编译打点内核使用 arch=3510。每张卡为有限计数器另外预留 128 MiB，以容纳预热及正式请求。
+
+```bash
+source csrc/npu/deep_gemm/env.sh
+export PYTHONDONTWRITEBYTECODE=1 MAX_JOBS=5
+export AFD_MAX_MBT=32768 AFD_MBT=32768 AFD_DG_MERGE_LIMIT=1
+export AFD_DG_COMBINE_TRANSPORT=urma AFD_DG_SOURCE_ORDER=interleaved AFD_DG_FFN_PROFILE=0
+export AFD_RUN_ROOT="$PWD/runs"
+(
+  cd csrc/npu/deep_gemm
+  python3 setup.py build_ext --inplace
+  export DG_JIT_CACHE_DIR="$PWD/build/sync-cache"
+  mkdir -p "$DG_JIT_CACHE_DIR"
+  python3 -B - <<'PY'
+import afd_deep_gemm as dg
+for n in (16384, 128, 1, 4096):
+    for enabled in (True, False):
+        print(dg.precompile(8, 416, n, 6, 5120, 2304, 1, arch=3510, sync_timing=enabled))
+PY
+)
+bash afd_va035_offline.sh build inside
+bash recipe/npu/va035/variable/run.sh check
+(
+  cd recipe/npu/va035/stages/ep8
+  python3 -B inputs.py
+  python3 -B checks.py
+)
+```
+
+原始环境的运行时可能复用设备上过期的通信组件。入口为当前进程构造临时目录，用带版本号的文件名重新加载原厂 P253 通信包，内容与安装包逐字节相同。容器 CANN 安装目录保持原样。入口只针对该镜像。独立 JIT 缓存第一次会编译部分形状，需检查正式回放时间窗的写入。可以预先复用同镜像 /opt/deep-build-cache/dg_jit 中已提交的通用内核，保留各自独立构建的 MegaMoE 与异步算子。
+
+八卡连续空闲 300 秒并获得作业锁后运行。异步使用与无打点版相同的 KV 容量。本次沿用上一轮已核验的 runs/calibration-apc.json，每张 A 卡 44656607395 字节。不同硬件和模型配置需要重新校准。单独选择 probe 或 sync 不需要这份文件。
+
+```bash
+export STAGE_BASE=$(mktemp -d /dev/shm/dgstages.XXXXXXXX)
+cp runs/calibration-apc.json "$STAGE_BASE/"
+bash recipe/npu/va035/stages/run.sh all
+```
+
+入口还支持 probe、sync 和 async。probe 比较开启计时前后的 BF16 输出、逐专家计数、同卡时间顺序和时间守恒。sync 的原始记录为 sync/sync_0.bin 至 sync/sync_7.bin，分析表在 sync/sync_timing。async 的原始记录为 timing/rank0.bin 至 timing/rank7.bin。按 work 文件中的 first_slots、last_slots 与 F 回执裁剪，使用槽位、序号、层号、行数关联，不能按不同 F 卡的执行次序直接对齐。每一张 F 卡须独立匹配所有 A 任务。只用同一时钟域的差值，不能跨卡或跨 AI CPU 和 AIV 时钟直接相减。工作目录为临时内存盘，运行完成后将结果保存到持久存储。
