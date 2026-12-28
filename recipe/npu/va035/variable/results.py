@@ -25,6 +25,9 @@ from data import (
 )
 
 
+TOTAL_CARDS = 2 * WIDTH
+
+
 def table(path, rows):
     with path.open("w", newline="") as f:
         w = csv.DictWriter(f, list(rows[0]))
@@ -64,7 +67,7 @@ def window(rows, lo, hi):
         start_ns=lo,
         end_ns=hi,
         cluster_tps=rates,
-        card_tps={k: v / WIDTH for k, v in rates.items()},
+        card_tps={k: v / TOTAL_CARDS for k, v in rates.items()},
         dp_requests=[sum(r["dp"] == i for r in rows) for i in range(WIDTH)],
     )
 

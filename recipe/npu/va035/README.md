@@ -266,3 +266,23 @@ For this experimental branch see [Nova return](../../../csrc/npu/deep_gemm/NOVA_
 Use `AFD_DG_COMBINE_TRANSPORT=urma`, `AFD_DG_SOURCE_ORDER=interleaved` and
 `AFD_DG_MERGE_LIMIT=8` (or 1 for a single ticket). Rebuild in this checkout
 before running. The CCU shared object is a separate build product.
+
+### Variable-length local APC replay (A5 CLOS)
+
+Use the in-container entry `bash recipe/npu/va035/variable/run.sh` with
+`check` on CPU and `all` under the eight-device reservation. The existing
+fixed-length modes are unchanged. Build the four operators with
+`AFD_MAX_MBT=32768 bash afd_va035_offline.sh build inside` first. This
+experimental Flash 1017 runner uses the eight pretokenized shards specified
+in `variable/data.py`. Each original shard has a separate prefix cache salt.
+The runner checks answers with real routing against native DP8, calibrates
+the DBO memory budget, then uses forced routing and a merge limit of one for
+a JIT pass and a fresh-engine measurement. Both passes prefill the first
+turns at 8192 tokens per A, drain, and replay every turn with chunking off
+and a 32768-token budget. Each A has 256 slots. No profiler is required.
+
+For each execution, `runs/` contains separate A/F logs, per-request APC and
+per-forward timings, and a receipt audit. Use the final `apc-bench` metrics
+archive. Per-card rates divide by all eight devices. The steady interval
+counts completions in the intersection of the four independent A windows.
+Only the probe evaluates answer quality. The forced workload is for speed.
