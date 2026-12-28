@@ -217,7 +217,7 @@ def verify_answers(tok, expected, results):
     return rows
 
 
-def options(native, force, workload: FlashWorkload):
+def engine_options(native, force, workload):
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
     kv = int(os.environ["AFD_KV_BYTES"])
@@ -263,11 +263,6 @@ def options(native, force, workload: FlashWorkload):
         attention_backend=AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41,
         additional_config={"enable_force_eplb": force, "force_eplb_peak_to_mean": 1.0},
     )
-    # Allocation geometry stays identical on all ranks. Limit the scheduler
-    # itself so a continuously queued short rank cannot refill up to MBT.
-    scheduled = workload.lengths[RANK] * workload.batches[RANK]
-    if scheduled < workload.mbt:
-        opts["max_num_scheduled_tokens"] = scheduled
     if not native:
         opts.update(
             worker_cls="afd_plugin.v1.worker.npu.flash035.FlashAttentionWorker",
@@ -275,6 +270,16 @@ def options(native, force, workload: FlashWorkload):
             dbo_prefill_token_threshold=8,
             dbo_decode_token_threshold=2,
         )
+    return opts
+
+
+def options(native, force, workload: FlashWorkload):
+    opts = engine_options(native, force, workload)
+    # Allocation geometry stays identical on all ranks. Limit the scheduler
+    # itself so a continuously queued short rank cannot refill up to MBT.
+    scheduled = workload.lengths[RANK] * workload.batches[RANK]
+    if scheduled < workload.mbt:
+        opts["max_num_scheduled_tokens"] = scheduled
     return opts
 
 

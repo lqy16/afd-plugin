@@ -2,10 +2,10 @@
 """CLOS VA0.35 offline benchmark: immutable data, CPU-only preflight."""
 
 import hashlib
-from itertools import zip_longest
 import json
 import sys
 from importlib.metadata import version
+from itertools import zip_longest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[4]
