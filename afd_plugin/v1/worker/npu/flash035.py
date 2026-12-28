@@ -82,7 +82,10 @@ class FlashAttentionWorker(NPUWorker):
             or not config.engram_config
             or not config.engram_config.dp_shared_memory
             or not config.engram_config.cpu_offload
-            or config.cache_config.enable_prefix_caching
+            or (
+                config.cache_config.enable_prefix_caching
+                and os.environ.get("AFD_VA035_APC") != "1"
+            )
             or config.model_config.skip_tokenizer_init
             or not p.enable_expert_parallel
             or p.expert_placement_strategy != "linear"

@@ -6,7 +6,7 @@ root=$(cd "$(dirname "$0")" && pwd -P)
 cd "$root"
 mode=${1:-check}
 case "$mode" in
-  build|check|full|smoke|accuracy|calibrate|benchmark|profile|native-accuracy|native-benchmark) ;;
+  native-apc|apc-calibrate|apc-jit|apc-bench|build|check|full|smoke|accuracy|calibrate|benchmark|profile|native-accuracy|native-benchmark) ;;
   *) echo "Unsupported VA035 mode $mode" >&2; exit 2 ;;
 esac
 # The relay runs directly inside the container and skips docker exec.
@@ -108,4 +108,9 @@ if [[ $mode != check && $(grep -c 'No running processes found in NPU' "$AFD_RUN/
     echo "Require 8 idle NPUs. See $AFD_RUN/npu.txt"
     exit 2
 fi
+case "$mode" in
+    native-apc|apc-*)
+        export AFD_VA035_APC=1
+        exec python3 -B recipe/npu/va035/variable/driver.py "$mode" ;;
+esac
 exec python3 -B recipe/npu/va035/launch.py "$mode"
